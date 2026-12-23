@@ -134,11 +134,21 @@ def workbench(text):
       });''')
     text = replace(text, '    window.freehandLanguage?.(prefs.language);',
                    '    window.freehandLanguage?.(prefs.language);\n    desktop?.setUILanguage?.(prefs.language).catch(() => {});')
+    first = text.index('    async git(body, sid) {')
+    last = text.index('    async preview(body, sid) {', first)
+    text = text[:first] + (SRC / 'web-git.js').read_text(encoding='utf-8') + text[last:]
     return text
 
 
 def app(text):
     text = replace(text, '  title.append(lettering);', '  title.append(lettering, el("span", "welcome-zh", "让模型放手去做！"));')
+    text = replace(text, '  node.append(el("span", "toast-message", cap(text)));',
+                   '  node.append(el("span", mark === "raw" ? "toast-message raw" : "toast-message", '
+                   'mark === "raw" ? text : cap(text)));')
+    text = replace(text, 'function confirmDialog(title, text, action, { danger = false, extra = null } = {}) {',
+                   'function confirmDialog(title, text, action, { danger = false, extra = null, rawText = false } = {}) {')
+    text = replace(text, '    box.append(el("h2", "", title), el("p", "", text));\n    if (extra)',
+                   '    box.append(el("h2", "", title), el("p", rawText ? "raw" : "", text));\n    if (extra)')
     return text
 
 

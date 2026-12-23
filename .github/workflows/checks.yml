@@ -25,6 +25,8 @@ jobs:
           $js = '(() => { const zh = {}, patterns = []; const translate = () => null;'
           $files = Get-Content source/web-words.js, source/web-observer.js -Raw
           ((@($js) + @($files)) -join "`n") | node --check -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (@('({', (Get-Content source/web-git.js -Raw), '});') -join "`n") | node --check -
       - name: Check PowerShell installer syntax
         shell: pwsh
         run: |

@@ -23,6 +23,89 @@ RENDERER_CHECK = r'''
     for (let i = 0; i < 40 && !ready(); i++) await wait();
     return ready();
   };
+
+  const gitTranslations = async (zh) => {
+    const t = (en, cn) => zh ? cn : en;
+    const host = document.createElement('div');
+    get('#side').append(host);
+    const originalFetch = window.fetch;
+    let gitWrites = 0;
+    window.fetch = (url, options) => {
+      const route = new URL(url, location.href).pathname;
+      if (!/^\/api\/workbench\/git(?:-diff|-commit)?$/.test(route)) return originalFetch(url, options);
+      if (options?.method && options.method !== 'GET') {
+        gitWrites++;
+        return Promise.resolve(Response.json({error: 'Test never writes Git state'}, {status: 400}));
+      }
+      if (route.endsWith('/git-diff')) return Promise.resolve(Response.json({patch: '', cut: false}));
+      if (route.endsWith('/git-commit')) return Promise.resolve(Response.json({patch: 'Settings', cut: true}));
+      return Promise.resolve(Response.json({root: '/tmp/mock', branch: 'Changes', branches: ['Changes', 'topic'],
+        files: [{path: 'Settings', index: 'M', worktree: 'U', unchecked: true}],
+        log: 'abcdef\tAuthor\t2 hours ago\tSettings', upstream: 'origin/Changes', ahead: 0, behind: 0,
+        worktrees: [{branch: 'History', worktree: 'Settings'}], push_to: 'origin/Changes',
+        remotes: ['Settings'], stashes: []}));
+    };
+    const findButton = (label, root = host) => [...root.querySelectorAll('button')].find(b => b.textContent.trim() === label);
+    const click = (label, root = host) => {
+      const b = findButton(label, root);
+      check(b, `Git button: ${label}`);
+      b.click();
+    };
+    const tab = (name) => host.querySelector(`button[data-name="${name}"]`).click();
+    const confirm = async (label, title, detail, root = host, exact = false) => {
+      click(label, root);
+      const isDialog = () => [...document.querySelectorAll('dialog[open]')]
+        .find(d => d.querySelector('h2')?.textContent === title);
+      check(await until(isDialog), `Git dialog: ${title}`);
+      const dlg = isDialog();
+      const p = dlg.querySelector('p')?.textContent;
+      check(exact ? p === detail : p?.includes(detail), `Git dialog detail: ${p}`);
+      check(await until(() => findButton(t('Cancel', '取消'), dlg)), 'Git dialog cancellation localized');
+      click(t('Cancel', '取消'), dlg);
+    };
+    try {
+      await window.freehandWorkbench.render('git', host);
+      check(host.querySelector('.git-branch b').textContent === 'Changes', 'Git branch name unchanged');
+      check([...host.querySelectorAll('.wb-tabs button')].map(x => x.textContent).join('|') ===
+        t('Changes|History|Branches|Remotes|Worktrees', '改动|历史|分支|远程仓库|工作树'), 'Git tab labels');
+      check(await until(() => findButton(t('Preview', '预览'))), 'Git file tools localized');
+      const file = host.querySelector('.git-files input');
+      check(file.getAttribute('aria-label') === t('Select Settings', '选择 Settings'), 'Git path accessibility label');
+      file.click();
+      await confirm(t('Discard unstaged…', '丢弃未暂存的改动…'), t('Discard unstaged changes?', '丢弃未暂存的改动？'),
+        'Settings', host, true);
+      await confirm(t('Commit staged', '提交暂存改动'), t('Commit staged files?', '提交已暂存的文件？'),
+        t('Only the index is committed.', '仅提交暂存区中的内容。'));
+      tab('History');
+      check(host.querySelector('.git-content').textContent.includes(t('No stashes', '没有贮藏')), 'Git stash empty state');
+      host.querySelector('.commit-row').click();
+      check(await until(() => host.querySelector('pre.git-patch').textContent.includes(t('[Truncated]', '[已截断]'))),
+        'Git truncated history indicator');
+      check(host.querySelector('pre.git-patch').textContent.startsWith('Settings\n'), 'Git history output unchanged');
+      tab('Branches');
+      await confirm(t('Merge…', '合并…'), t('Merge branch?', '合并分支？'),
+        t('Merge Changes into Changes?', '将分支 Changes 合并到 Changes？'));
+      tab('Remotes');
+      check(host.querySelector('.git-content .card .what b').textContent === 'Settings', 'Git remote name unchanged');
+      await confirm(t('Remove…', '移除…'), t('Remove remote?', '移除远程仓库？'),
+        t('Local branches and commits are kept.', '本地分支和提交会保留。'));
+      tab('Worktrees');
+      check(host.querySelector('.git-content .card .what span').textContent === 'Settings', 'Git worktree path unchanged');
+      await confirm(t('Remove…', '移除…'), t('Remove worktree?', '移除工作树？'),
+        t('The branch and history are kept.', '分支和提交历史会保留。'));
+      host.querySelector('.git-options').click();
+      const popup = get('.pop');
+      check(findButton(t('Fetch', '获取'), popup), 'Git fetch menu item');
+      await confirm(t('Push', '推送'), t('Push', '推送'), t('Push goes to origin/Changes.', '推送目标：origin/Changes。'), popup);
+      toast('settings', null, 'raw');
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      check(document.querySelector('.toast-message.raw')?.textContent === 'settings', 'Git raw output unchanged');
+      check(gitWrites === 0, 'Git UI checks must not write repository state');
+    } finally {
+      window.fetch = originalFetch;
+      host.remove();
+    }
+  };
   check(document.documentElement.lang === 'zh-CN', 'default language');
   check(get('#new span').textContent === '新建会话', 'new conversation button');
   check(get('#input').getAttribute('aria-label') === '发给模型的消息', 'composer accessibility');
@@ -42,6 +125,7 @@ RENDERER_CHECK = r'''
   toggle.removeAttribute('title');
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   check(!toggle.hasAttribute('title'), 'removed tooltip must stay removed');
+  await gitTranslations(true);
   window.freehandWorkbench.open('appearance');
   let select;
   for (let i = 0; i < 35 && !select; i++) {
@@ -85,6 +169,8 @@ RENDERER_CHECK = r'''
   check(get('#new span').textContent === 'New conversation', 'English button restored');
   check(get('#input').getAttribute('aria-label') === 'Message to the model', 'English accessibility restored');
   check(loose.textContent === 'Settings' && message.textContent === 'Settings', 'original content unchanged');
+  get('dialog[open] .settings-close')?.click();
+  await gitTranslations(false);
   return true;
 })()
 '''
@@ -132,13 +218,13 @@ def test(install, previous_bundle=None):
         '''        if (Menu.getApplicationMenu().items[0]?.label !== "文件") throw new Error("Chinese native menu");
         await win.webContents.executeJavaScript(''' + json.dumps(RENDERER_CHECK) + ''');
         if (Menu.getApplicationMenu().items[0]?.label !== "File") throw new Error("English native menu");
-        console.log("Dropdown contrast, language switch and original content verified");
+        console.log("Git translations, dropdown contrast and language switching verified");
         const frame = await smokeFrame(win.webContents);''')
     instrumented = replace(instrumented, 'console.error("The desktop smoke check could not capture a rendered page.");',
                            'console.error(error.message);')
     try:
         (install / ASAR).write_bytes(pack(header, data, {'main.js': instrumented.encode()}))
-        smoke(install, 'Dropdown contrast, language switch and original content verified')
+        smoke(install, 'Git translations, dropdown contrast and language switching verified')
     finally:
         (install / ASAR).write_bytes(localized)
     unusual = install / files[-1]['path']
