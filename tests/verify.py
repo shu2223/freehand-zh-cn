@@ -49,6 +49,35 @@ RENDERER_CHECK = r'''
     select = get('select[aria-label="语言"]');
   }
   check(select?.value === 'zh', 'Chinese appearance settings');
+  const previousTheme = document.documentElement.getAttribute('data-theme');
+  const mockList = document.createElement('select');
+  const group = document.createElement('optgroup');
+  group.label = 'Models';
+  const option = new Option('Model A', 'a');
+  group.append(option);
+  mockList.append(group);
+  select.after(mockList);
+  const luminance = (cssColor) => {
+    const rgb = cssColor.match(/[\d.]+/g).slice(0, 3).map(x => {
+      const c = Number(x) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  };
+  for (const theme of ['dark', 'light']) {
+    document.documentElement.dataset.theme = theme;
+    for (const node of [select.options[0], group, option]) {
+      const style = getComputedStyle(node);
+      check(/^rgb\(/.test(style.backgroundColor), `${theme} option background must be opaque`);
+      const fg = luminance(style.color), bg = luminance(style.backgroundColor);
+      check((Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) >= 4.5, `${theme} option contrast`);
+      check(theme === 'dark' ? fg > bg : fg < bg, `${theme} option colors follow the theme`);
+    }
+  }
+  mockList.remove();
+  if (previousTheme === null) document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', previousTheme);
+
   select.value = 'en';
   select.dispatchEvent(new Event('change', {bubbles: true}));
   await wait();
@@ -61,8 +90,8 @@ RENDERER_CHECK = r'''
 '''
 
 
-def patch(action, install, expected=0):
-    result = subprocess.run(['powershell.exe', '-NoProfile', '-File', PATCH / 'Patch.ps1',
+def patch(action, install, expected=0, bundle=PATCH):
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-File', bundle / 'Patch.ps1',
                              '-Action', action, '-InstallDir', install], capture_output=True, timeout=30)
     for text in (result.stdout, result.stderr):
         if text:
@@ -80,7 +109,7 @@ def smoke(install, suffix):
     assert result.returncode == 0 and suffix in out, (result.returncode, out)
 
 
-def test(install):
+def test(install, previous_bundle=None):
     manifest = json.loads((PATCH / 'manifest.json').read_bytes())
     files = manifest['files']
     for f in files:
@@ -103,13 +132,13 @@ def test(install):
         '''        if (Menu.getApplicationMenu().items[0]?.label !== "文件") throw new Error("Chinese native menu");
         await win.webContents.executeJavaScript(''' + json.dumps(RENDERER_CHECK) + ''');
         if (Menu.getApplicationMenu().items[0]?.label !== "File") throw new Error("English native menu");
-        console.log("Language switch and original content verified");
+        console.log("Dropdown contrast, language switch and original content verified");
         const frame = await smokeFrame(win.webContents);''')
     instrumented = replace(instrumented, 'console.error("The desktop smoke check could not capture a rendered page.");',
                            'console.error(error.message);')
     try:
         (install / ASAR).write_bytes(pack(header, data, {'main.js': instrumented.encode()}))
-        smoke(install, 'Language switch and original content verified')
+        smoke(install, 'Dropdown contrast, language switch and original content verified')
     finally:
         (install / ASAR).write_bytes(localized)
     unusual = install / files[-1]['path']
@@ -125,11 +154,26 @@ def test(install):
     patch('Status', install)
     for f in files:
         assert sha((install / f['path']).read_bytes()) == f['original']
+    if previous_bundle:
+        patch('Install', install, bundle=previous_bundle)
+        patch('Status', install)
+        patch('Restore', install)
+        for f in files:
+            assert sha((install / f['path']).read_bytes()) == f['original']
+        patch('Install', install, bundle=previous_bundle)
+        patch('Install', install)
+        for f in files:
+            assert sha((install / f['path']).read_bytes()) == f['localized']
+        patch('Restore', install)
+        for f in files:
+            assert sha((install / f['path']).read_bytes()) == f['original']
+        print('Upgrade from previous release and original restore verified')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--original-dir', type=Path, default=Path(os.environ['LOCALAPPDATA']) / 'Programs/freehand-desktop')
+    parser.add_argument('--previous-bundle', type=Path, help='optional path to unpacked previous patch')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='freehand-zh-verify-', ignore_cleanup_errors=True) as tmp:
-        test(shutil.copytree(args.original_dir, Path(tmp) / 'Freehand'))
+        test(shutil.copytree(args.original_dir, Path(tmp) / 'Freehand'), args.previous_bundle)

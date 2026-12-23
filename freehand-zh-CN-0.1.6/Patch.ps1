@@ -10,19 +10,22 @@ function Get-Hash([string] $Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-function Set-Resource([string] $Source, [string] $Target) {
+function Set-Resource([string] $Source, [string] $Target, [string] $Previous) {
     $temp = $Target + '.freehand-zh-' + [Guid]::NewGuid().ToString('N') + '.tmp'
-    $previous = $temp + '.previous'
+    $discardPrevious = [string]::IsNullOrEmpty($Previous)
+    if ($discardPrevious) { $Previous = $temp + '.previous' }
     try {
         [IO.File]::Copy($Source, $temp)
-        [IO.File]::Replace($temp, $Target, $previous)
+        [IO.File]::Replace($temp, $Target, $Previous)
     } finally {
         if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
-        if ([IO.File]::Exists($previous)) { [IO.File]::Delete($previous) }
+        if ($discardPrevious -and [IO.File]::Exists($Previous)) { [IO.File]::Delete($Previous) }
     }
 }
 
 $lock = $null
+$transaction = $null
+$keepTransaction = $false
 try {
     $root = (Resolve-Path -LiteralPath $InstallDir).ProviderPath.TrimEnd('\')
     $exe = Join-Path $root 'Freehand.exe'
@@ -40,7 +43,7 @@ try {
         $target = Join-Path $root $entry.path
         if (-not [IO.File]::Exists($target)) { throw ('Resource missing: ' + $entry.path) }
         $actual = Get-Hash $target
-        if ($actual -ne $entry.original -and $actual -ne $entry.localized) {
+        if ($actual -ne $entry.original -and $actual -ne $entry.localized -and $actual -notin @($entry.previous)) {
             throw ('Unsupported or modified Freehand build. No resources were changed: ' + $entry.path)
         }
         $entries += [pscustomobject]@{
@@ -50,11 +53,13 @@ try {
         }
     }
     $localized = @($entries | Where-Object { $_.Hash -eq $_.Entry.localized }).Count
+    $modified = @($entries | Where-Object { $_.Hash -ne $_.Entry.original }).Count
     if ($Action -eq 'Status') {
-        Write-Host ("Freehand {0}: {1}/{2} resources localized." -f $manifest.version, $localized, $entries.Count)
+        Write-Host ("Freehand {0}: {1}/{2} resources current, {3} from a previous patch." -f `
+            $manifest.version, $localized, $entries.Count, ($modified - $localized))
         exit 0
     }
-    if (($Action -eq 'Install' -and $localized -eq $entries.Count) -or ($Action -eq 'Restore' -and $localized -eq 0)) {
+    if (($Action -eq 'Install' -and $localized -eq $entries.Count) -or ($Action -eq 'Restore' -and $modified -eq 0)) {
         Write-Host 'Nothing to change.'
         exit 0
     }
@@ -68,15 +73,14 @@ try {
                 [IO.File]::Copy($f.Target, $f.Saved)
             }
         }
-        if ($Action -eq 'Install' -or $f.Hash -eq $f.Entry.localized) {
+        if ($Action -eq 'Install' -or $f.Hash -ne $f.Entry.original) {
             if (-not [IO.File]::Exists($f.Saved) -or (Get-Hash $f.Saved) -ne $f.Entry.original) {
                 throw ('Valid original backup required: ' + $f.Entry.path)
             }
         }
-        if ($Action -eq 'Restore' -and $f.Hash -eq $f.Entry.localized -and (Get-Hash $f.Payload) -ne $f.Entry.localized) {
-            throw ('Keep the patch package intact for safe rollback: ' + $f.Entry.path)
-        }
     }
+    $transaction = Join-Path $backup ('transaction-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($transaction)
     $changed = @()
     try {
         foreach ($f in $entries) {
@@ -84,18 +88,25 @@ try {
             if ($f.Hash -eq $wanted) { continue }
             if ((Get-Hash $f.Target) -ne $f.Hash) { throw ('Resource changed during patch: ' + $f.Entry.path) }
             $source = if ($Action -eq 'Install') { $f.Payload } else { $f.Saved }
-            Set-Resource $source $f.Target
             $changed += $f
+            Set-Resource $source $f.Target (Join-Path $transaction $f.Entry.payload)
         }
     } catch {
         $failure = $_
         foreach ($f in $changed) {
             try {
                 $expected = if ($Action -eq 'Install') { $f.Entry.localized } else { $f.Entry.original }
-                if ((Get-Hash $f.Target) -ne $expected) { throw 'File changed after the patch started.' }
-                $previous = if ($Action -eq 'Install') { $f.Saved } else { $f.Payload }
+                $previous = Join-Path $transaction $f.Entry.payload
+                $actual = Get-Hash $f.Target
+                if ($actual -eq $f.Hash) { continue }
+                if ($actual -ne $expected -or (Get-Hash $previous) -ne $f.Hash) {
+                    throw 'File changed after the patch started, or the pre-change copy could not be verified.'
+                }
                 Set-Resource $previous $f.Target
-            } catch { Write-Warning ('Could not roll back: ' + $f.Entry.path + ' (' + $_.Exception.Message + ')') }
+            } catch {
+                $keepTransaction = $true
+                Write-Warning ('Could not roll back: ' + $f.Entry.path + ' (' + $_.Exception.Message + ')')
+            }
         }
         throw $failure
     }
@@ -109,5 +120,9 @@ try {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
 } finally {
+    if ($transaction -and (Test-Path -LiteralPath $transaction)) {
+        if ($keepTransaction) { Write-Warning ('Pre-change copies retained at: ' + $transaction) }
+        else { Remove-Item -LiteralPath $transaction -Recurse -ErrorAction SilentlyContinue }
+    }
     if ($null -ne $lock) { $lock.Dispose() }
 }

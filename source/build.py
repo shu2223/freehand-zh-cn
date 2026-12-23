@@ -150,13 +150,7 @@ def config():
                                       + (SRC / 'web-observer.js').read_text(encoding='utf-8')).encode(),
         WEB + 'workbench.js': lambda raw: workbench(raw.decode()).encode(),
         WEB + 'app.js': lambda raw: app(raw.decode()).encode(),
-        WEB + 'app.css': lambda raw: raw + '''
-/* Use native font rendering for the Simplified Chinese welcome line. */
-.welcome-tagline .welcome-zh { display: none; }
-html[lang="zh-CN"] .welcome-tagline > img,
-html[lang="zh-CN"] .welcome-tagline > .welcome-motion { display: none; }
-html[lang="zh-CN"] .welcome-tagline .welcome-zh { display: block; font-size: clamp(22px, 4vw, 34px); }
-'''.encode(),
+        WEB + 'app.css': lambda raw: raw + b'\n' + (SRC / 'web-theme.css').read_bytes(),
         WEB + 'welcome-motion.js': lambda raw: replace(raw.decode(),
             'const brand = box.querySelector(".welcome-brand"), tagline = box.querySelector(".welcome-tagline");',
             'const brand = box.querySelector(".welcome-brand");\n    const tagline = root.lang === "zh-CN" ? null : box.querySelector(".welcome-tagline");').encode(),
@@ -165,10 +159,12 @@ html[lang="zh-CN"] .welcome-tagline .welcome-zh { display: block; font-size: cla
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--install', type=Path, default=Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local')) / 'Programs/freehand-desktop')
+    local = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local'))
+    parser.add_argument('--install', type=Path, default=local / 'Programs/freehand-desktop')
     parser.add_argument('--out', type=Path, default=SRC.parent / 'freehand-zh-CN-0.1.6')
     args = parser.parse_args()
     known = json.loads((SRC / 'originals.json').read_bytes())
+    previous = json.loads((SRC / 'previous.json').read_bytes())
     manifest = {'version': '0.1.6', 'files': []}
     payload = args.out / 'payload'
     payload.mkdir(parents=True, exist_ok=True)
@@ -179,7 +175,8 @@ def main():
         after = patch(before)
         name = f'{index}.bin'
         (payload / name).write_bytes(after)
-        manifest['files'].append({'path': rel, 'payload': name, 'original': sha(before), 'localized': sha(after)})
+        manifest['files'].append({'path': rel, 'payload': name, 'original': sha(before),
+                                  'localized': sha(after), 'previous': previous.get(rel, [])})
     (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
 
 
