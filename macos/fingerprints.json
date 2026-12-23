@@ -1,0 +1,21 @@
+{
+  "original": {
+    "Resources/app.asar": "7fe5286d218959f1708c1953ecf317fd3b874fc85b5a0da1f276391564182299",
+    "Resources/freehand/_internal/freehand/web/i18n.js": "4e8c5101c9e60d8f5457024d3f9f3e83af6055141dd21629f396d0195d27d995",
+    "Resources/freehand/_internal/freehand/web/workbench.js": "73f47e33798e628f21f08ee2e9d6a848c1293663fefdb2cd6d984667c7ff923d",
+    "Resources/freehand/_internal/freehand/web/app.js": "ce3b6b007778ffc458483c0a4aec58d78c77ee323ff0069098f97b95ac639569",
+    "Resources/freehand/_internal/freehand/web/app.css": "a75f99e0071885c0a83cac50ccb6b3378287bfecd6bdd6f509ac4c0c734c5278",
+    "Resources/freehand/_internal/freehand/web/welcome-motion.js": "3886f1cc84ebff84870b476dba1ba10dd8ef62edce27aa88448da6dab56a1966",
+    "MacOS/Freehand": "0d0a6d19bf03f023dd9d366679559435760e1fb1cef1baf8415670611dbd2a84",
+    "Info.plist": "4a494d3307e362bb280e5f9a920cab17bd2757c682d1d387a3eb2dd423e050b4",
+    "_CodeSignature/CodeResources": "10ef0517158a76f5fd63aca4c89ffeb36a18461dd50c99f81a14e5df50619960"
+  },
+  "localized": {
+    "Resources/app.asar": "b2b3b1a721ea33f14dd041ac482d9968bd49931d6d07a81ceee34457ce719423",
+    "Resources/freehand/_internal/freehand/web/i18n.js": "d8cf79fff43ef8980efad1817a44a1a876d26621fab033728855c058f59df464",
+    "Resources/freehand/_internal/freehand/web/workbench.js": "95457c269b5164b51622095446ad367489647df10c41345dd259601f1e788536",
+    "Resources/freehand/_internal/freehand/web/app.js": "754a05752fff67378796a91110b42c7d050a304c4797f02a67ada2ad2ea20eea",
+    "Resources/freehand/_internal/freehand/web/app.css": "e2bc844cf4333f482e262392606cfc135998aec0ca131014a00e2427f912b5ed",
+    "Resources/freehand/_internal/freehand/web/welcome-motion.js": "23ae1f349983b6f2f42b38803f73f07cc3de98f66c969bd769a357ece4a9638b"
+  }
+}

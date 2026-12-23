@@ -60,7 +60,7 @@ def pack(header, data, changes):
     return struct.pack('<IIII', 4, len(padded) + 8, len(padded) + 4, len(raw)) + padded + payload
 
 
-def desktop(raw):
+def desktop(raw, *, mac=False):
     header, data = read_asar(raw)
     original = {k: contents(item, data) for k, item in entries(header)}
     if json.loads(original['package.json'])['version'] != '0.1.6':
@@ -106,8 +106,9 @@ ipcMain.handle("set-shortcuts",''')
                    r'error + "\n\n" + ui("Conversations and credentials were not removed.")')
     main = replace(main, '["Retry", "Choose CLI…", "Open data folder", "Installation help", "Quit"], defaultId',
                    '["Retry", "Choose CLI…", "Open data folder", "Installation help", "Quit"].map(ui), defaultId')
-    main = replace(main, r'"To install from a source checkout, run:\n\n" + INSTALL',
-                   r'ui("To install from a source checkout, run:") + "\n\n" + INSTALL')
+    help_text = ('Released builds include the CLI. For a source checkout, install it with:' if mac
+                 else 'To install from a source checkout, run:')
+    main = replace(main, rf'"{help_text}\n\n" + INSTALL', rf'ui("{help_text}") + "\n\n" + INSTALL')
     main = replace(main, 'showDialog: (options) => dialog.showMessageBox(win, options), openExternal:',
                    '''showDialog: (options) => dialog.showMessageBox(win, { ...options,
         message: ui(options.message), detail: options.detail?.split("\\n").map(ui).join("\\n"),
@@ -116,8 +117,12 @@ ipcMain.handle("set-shortcuts",''')
                    '  const result = await installedUpdates();\n  return { ...result, message: ui(result.message) };')
     preload = replace(original['preload.js'].decode(), '  platform: process.platform,',
                       '  platform: process.platform,\n  setUILanguage: (language) => ipcRenderer.invoke("set-ui-language", language),')
+    words = (SRC / 'desktop-zh.cjs').read_text(encoding='utf-8')
+    if mac:
+        extra = (SRC / 'desktop-mac-words.js').read_text(encoding='utf-8')
+        words = replace(words, 'const words = {\n', 'const words = {\n' + extra)
     return pack(header, data, {'main.js': main.encode(), 'preload.js': preload.encode(),
-                               'desktop-zh.cjs': (SRC / 'desktop-zh.cjs').read_bytes()})
+                               'desktop-zh.cjs': words.encode()})
 
 
 def workbench(text):
@@ -152,13 +157,17 @@ def app(text):
     return text
 
 
-def config():
+def config(*, mac=False):
+    observer = (SRC / 'web-observer.js').read_text(encoding='utf-8')
+    if mac:
+        # Preserve the extra translation roots in the Mac build's original i18n.js.
+        observer = replace(observer, '#drawer,dialog,.pop', '#drawer,#dialog,dialog,#notice,#latest,.pop')
     return {
-        ASAR: desktop,
+        ASAR: lambda raw: desktop(raw, mac=mac),
         WEB + 'i18n.js': lambda raw: (raw.decode().split('  const originals = new WeakMap();', 1)[0]
                                       + (SRC / 'web-words.js').read_text(encoding='utf-8')
                                       + (SRC / 'web-service-words.js').read_text(encoding='utf-8')
-                                      + (SRC / 'web-observer.js').read_text(encoding='utf-8')).encode(),
+                                      + observer).encode(),
         WEB + 'workbench.js': lambda raw: workbench(raw.decode()).encode(),
         WEB + 'app.js': lambda raw: app(raw.decode()).encode(),
         WEB + 'app.css': lambda raw: raw + b'\n' + (SRC / 'web-theme.css').read_bytes(),

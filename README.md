@@ -1,22 +1,31 @@
 # Freehand 简体中文补丁
 
-适用于 **Freehand 0.1.6（Windows x64，匹配已验证的构建）** 的非官方汉化补丁。它补齐了桌面菜单、欢迎页、常见更新与恢复提示，以及工作台部分遗漏的翻译。桌面菜单会跟随「设置 → 外观 → 语言」切换。会话内容、模型回复、代码和终端输出不会被翻译。包括深色主题下的下拉选项对比度修复，以及 Git 面板、会话删除、终端限制、工作区和文件预览的提示补译。
+适用于 **Freehand 0.1.6（Windows x64 / macOS Apple 芯片，仅限已验证的构建）** 的非官方汉化补丁。它补齐了桌面菜单、欢迎页、常见更新与恢复提示，以及工作台部分遗漏的翻译。桌面菜单会跟随「设置 → 外观 → 语言」切换。会话内容、模型回复、代码和终端输出不会被翻译。包括深色主题下的下拉选项对比度修复，以及 Git 面板、会话删除、终端限制、工作区和文件预览的提示补译。
 
 ## 下载、安装与恢复
+
+### macOS · Apple 芯片（arm64）
+
+1. [下载 Mac 补丁源码 ZIP](https://github.com/shu2223/freehand-zh-cn/archive/refs/heads/main.zip)，完整解压。需要 Python 3.9+，不要单独下载 `macos` 文件夹。
+2. 用 **⌘Q** 退出 Freehand，双击 `macos/Install.command`，完成后重新打开。如需恢复，退出后双击 `macos/Restore.command`。
+3. Mac 版在本机备份原版、生成补丁并重新进行本地临时签名。命令行用法、备份位置和限制见 [Mac 安装指南](macos/README.md)。
+
+### Windows · x64
 
 1. 从 [Releases](https://github.com/shu2223/freehand-zh-cn/releases/latest) 下载 `freehand-zh-CN-0.1.6-win-x64.zip`，完整解压。不要下载旁边 GitHub 自动生成的 `Source code` 压缩包来安装。
 2. 退出 Freehand，双击 `Install.cmd`，成功后重新打开。已安装前几版补丁可直接升级。未设置过语言时默认使用简体中文；已选择英文的用户可以到 **Settings → Appearance → Language → 简体中文** 切换。
 3. 如需恢复原版，退出 Freehand，双击 `Restore.cmd` 后重新打开。
 
-如果桌面菜单已变化而工作台仍是原样，请等任务结束并关闭集成终端，再到「设置 → 关于」重启本地服务。更多说明见[安装指南](freehand-zh-CN-0.1.6/README.md)。
+如果桌面菜单已变化而工作台仍是原样，请等任务结束并关闭集成终端，再到「设置 → 关于」重启本地服务。更多说明见 [Windows 安装指南](freehand-zh-CN-0.1.6/README.md)。
 
-**兼容性：** 同为 `0.1.6` 的不同构建也可能不兼容。补丁会检查 [SHA-256 文件指纹](source/originals.json)，备份原件，并拒绝覆盖未知构建。不提供 Freehand 本体或安装器；不支持 macOS、Linux 或其他版本。补丁不修改 `.freehand` 下的会话、凭据或项目文件。
+**兼容性：** 同为 `0.1.6` 的不同构建也可能不兼容。补丁会检查 SHA-256 文件指纹（[Windows](source/originals.json) / [macOS](macos/fingerprints.json)），备份原件，并拒绝覆盖未知构建。不提供 Freehand 本体或安装器；不支持 Intel Mac、Linux 或其他版本。补丁不修改 `.freehand` 下的会话、凭据或项目文件。
 
 ## 维护与贡献
 
 - `source/desktop-zh.cjs`：桌面词条；`source/web-words.js` 和 `source/web-observer.js`：网页补译和语言切换逻辑；`source/web-theme.css`：样式修复；`source/web-git.js`：Git 面板补译；`source/web-service-words.js`：仅用于提示区域的 Freehand 应用错误词条。
 - `source/build.py`：从已验证的原版安装生成资源和校验清单；`source/package.py`：生成 Release 压缩包及校验值。
-- `freehand-zh-CN-0.1.6/`：安装、恢复脚本和用户说明。构建产物不提交到 Git。
+- `freehand-zh-CN-0.1.6/`：Windows 安装、恢复脚本和用户说明。构建产物不提交到 Git。
+- `macos/patch.py`、`source/desktop-mac-words.js`：Mac 安装器和专用词条。使用 `python3 tests/verify_mac.py` 在 Mac 上验证，详见 [Mac 安装指南](macos/README.md)。
 
 在 Windows 上使用 Python 3.10+，保留一份未修改且指纹匹配的 Freehand 安装，然后在仓库根目录运行：
 

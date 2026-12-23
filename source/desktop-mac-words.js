@@ -1,0 +1,6 @@
+  "Released builds include the CLI. For a source checkout, install it with:": "发行版已内置 CLI。如果使用源码，请运行以下命令安装：",
+  "This Mac build cannot install updates in place: a Developer ID signature is required.": "此 Mac 版本没有 Developer ID 签名，无法直接安装更新。",
+  "This release is not marked Developer ID signed; automatic installation is disabled.": "此版本未标明使用 Developer ID 签名，已禁用自动安装。",
+  "This update cannot be installed automatically on this system.": "此系统不支持自动安装本次更新。",
+  "Automatic update failed. Check your connection or use the official installer.": "自动更新失败。请检查网络连接，或使用官方安装包。",
+  "Reconnecting to the local service…": "正在重新连接本地服务…",
