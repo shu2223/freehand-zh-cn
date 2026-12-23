@@ -106,6 +106,66 @@ RENDERER_CHECK = r'''
       host.remove();
     }
   };
+
+  const serviceMessages = async (zh) => {
+    const t = (en, cn) => zh ? cn : en;
+    const originalFetch = window.fetch;
+    const box = document.createElement('div');
+    get('#side').append(box);
+    const deleting = view.deleting;
+    const deletionError = "Close this conversation's integrated terminals before deleting it.";
+    const terminalError = "No such terminal in this session.";
+    const detailError = "The working folder is missing. Restore it or start a conversation in another folder.";
+    const unknown = 'Settings'; // This would have a translation in the regular UI dictionary.
+    let deletes = 0, workbenchError = detailError;
+    window.fetch = (url, options) => {
+      const path = new URL(url, location.href).pathname;
+      if (path === '/api/sessions/test-text-only/delete') {
+        deletes++;
+        return Promise.resolve(Response.json({error: deletionError}, {status: 409}));
+      }
+      if (path === '/api/workbench/trash') {
+        return Promise.resolve(Response.json({error: workbenchError}, {status: 409}));
+      }
+      return originalFetch(url, options);
+    };
+    try {
+      const attempt = deleteSession('test-text-only', 'Settings');
+      const deleteButton = () => [...document.querySelectorAll('dialog[open] button')]
+        .find(x => x.textContent === t('Delete', '删除'));
+      check(await until(deleteButton), 'Delete confirmation opens');
+      deleteButton().click();
+      await attempt;
+      const expected = t(deletionError, '请先关闭此会话的集成终端，再删除会话。');
+      check(await until(() => get('#notice span')?.textContent === expected), 'Delete conflict notice is localized');
+      check(deletes === 1 && view.diag.at(-1)?.detail.includes(deletionError), 'Original service error remains in diagnostics');
+      await window.freehandWorkbench.render('trash', box);
+      check(await until(() => box.querySelector('.wb-error')?.textContent === t(detailError,
+        '工作目录已不存在。请恢复该目录，或在其他目录新建会话。')), 'Workbench error shown in UI language');
+      workbenchError = unknown;
+      await window.freehandWorkbench.render('trash', box);
+      const terminal = document.createElement('div');
+      terminal.className = 'term-status';
+      terminal.textContent = terminalError;
+      const preview = document.createElement('div');
+      preview.className = 'preview-error';
+      preview.textContent = 'This file is too large to preview (limit 8 MB). Download it or open it with an app instead.';
+      box.append(terminal, preview);
+      const shell = document.createElement('pre');
+      shell.textContent = deletionError;
+      box.append(shell);
+      check(await until(() => terminal.textContent === t(terminalError, '此会话中没有该终端。')), 'Terminal error localized');
+      check(await until(() => preview.textContent === t('This file is too large to preview (limit 8 MB). Download it or open it with an app instead.',
+        '文件太大，无法预览（上限 8 MB）。请下载或用应用打开。')), 'Preview error keeps dynamic size');
+      check(box.querySelector('.wb-error')?.textContent === unknown && shell.textContent === deletionError,
+        'Unknown service errors and raw command output remain untouched');
+    } finally {
+      view.deleting = deleting;
+      window.fetch = originalFetch;
+      notice('');
+      box.remove();
+    }
+  };
   check(document.documentElement.lang === 'zh-CN', 'default language');
   check(get('#new span').textContent === '新建会话', 'new conversation button');
   check(get('#input').getAttribute('aria-label') === '发给模型的消息', 'composer accessibility');
@@ -126,6 +186,7 @@ RENDERER_CHECK = r'''
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   check(!toggle.hasAttribute('title'), 'removed tooltip must stay removed');
   await gitTranslations(true);
+  await serviceMessages(true);
   window.freehandWorkbench.open('appearance');
   let select;
   for (let i = 0; i < 35 && !select; i++) {
@@ -171,6 +232,7 @@ RENDERER_CHECK = r'''
   check(loose.textContent === 'Settings' && message.textContent === 'Settings', 'original content unchanged');
   get('dialog[open] .settings-close')?.click();
   await gitTranslations(false);
+  await serviceMessages(false);
   return true;
 })()
 '''
@@ -218,13 +280,13 @@ def test(install, previous_bundle=None):
         '''        if (Menu.getApplicationMenu().items[0]?.label !== "文件") throw new Error("Chinese native menu");
         await win.webContents.executeJavaScript(''' + json.dumps(RENDERER_CHECK) + ''');
         if (Menu.getApplicationMenu().items[0]?.label !== "File") throw new Error("English native menu");
-        console.log("Git translations, dropdown contrast and language switching verified");
+        console.log("Service notices, Git translations, contrast and language switching verified");
         const frame = await smokeFrame(win.webContents);''')
     instrumented = replace(instrumented, 'console.error("The desktop smoke check could not capture a rendered page.");',
                            'console.error(error.message);')
     try:
         (install / ASAR).write_bytes(pack(header, data, {'main.js': instrumented.encode()}))
-        smoke(install, 'Git translations, dropdown contrast and language switching verified')
+        smoke(install, 'Service notices, Git translations, contrast and language switching verified')
     finally:
         (install / ASAR).write_bytes(localized)
     unusual = install / files[-1]['path']

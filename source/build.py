@@ -157,6 +157,7 @@ def config():
         ASAR: desktop,
         WEB + 'i18n.js': lambda raw: (raw.decode().split('  const originals = new WeakMap();', 1)[0]
                                       + (SRC / 'web-words.js').read_text(encoding='utf-8')
+                                      + (SRC / 'web-service-words.js').read_text(encoding='utf-8')
                                       + (SRC / 'web-observer.js').read_text(encoding='utf-8')).encode(),
         WEB + 'workbench.js': lambda raw: workbench(raw.decode()).encode(),
         WEB + 'app.js': lambda raw: app(raw.decode()).encode(),

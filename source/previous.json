@@ -7,5 +7,8 @@
   ],
   "resources/freehand/_internal/freehand/web/app.js": [
     "9a8430812c381324069e97a0980175e3e0a25d618fdc8929a0bd96927e4defde"
+  ],
+  "resources/freehand/_internal/freehand/web/i18n.js": [
+    "df10008c2d72b8b3227484323ea9a9874146898fbddd282e72e2855bb19b91d0"
   ]
 }
