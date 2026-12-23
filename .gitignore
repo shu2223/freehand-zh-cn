@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+/freehand-zh-CN-0.1.6/manifest.json
+/freehand-zh-CN-0.1.6/payload/
+/freehand-zh-CN-0.1.6/LICENSE
+/freehand-zh-CN-0.1.6-win-x64.zip
+/SHA256SUMS.txt

@@ -1,0 +1,135 @@
+"""Verify install, rollback and language switching on a disposable Windows install copy."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from source.build import ASAR, contents, pack, read_asar, replace, sha
+
+PATCH = ROOT / 'freehand-zh-CN-0.1.6'
+
+RENDERER_CHECK = r'''
+(async () => {
+  const wait = () => new Promise(resolve => setTimeout(resolve, 100));
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const get = (selector) => document.querySelector(selector);
+  const until = async (ready) => {
+    for (let i = 0; i < 40 && !ready(); i++) await wait();
+    return ready();
+  };
+  check(document.documentElement.lang === 'zh-CN', 'default language');
+  check(get('#new span').textContent === '新建会话', 'new conversation button');
+  check(get('#input').getAttribute('aria-label') === '发给模型的消息', 'composer accessibility');
+  const toggle = document.createElement('button');
+  get('#side').append(toggle);
+  toggle.title = 'Settings';
+  const loose = document.createElement('span');
+  loose.className = 'queue-preview';
+  loose.textContent = 'Settings';
+  get('#dock').append(loose);
+  const message = document.createElement('div');
+  message.className = 'you';
+  message.textContent = 'Settings';
+  get('#log').append(message);
+  check(await until(() => toggle.title === '设置'), `dynamic tooltip translated: ${toggle.title} (${toggle.isConnected})`);
+  check(loose.textContent === 'Settings' && message.textContent === 'Settings', 'original message preserved');
+  toggle.removeAttribute('title');
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  check(!toggle.hasAttribute('title'), 'removed tooltip must stay removed');
+  window.freehandWorkbench.open('appearance');
+  let select;
+  for (let i = 0; i < 35 && !select; i++) {
+    await wait();
+    select = get('select[aria-label="语言"]');
+  }
+  check(select?.value === 'zh', 'Chinese appearance settings');
+  select.value = 'en';
+  select.dispatchEvent(new Event('change', {bubbles: true}));
+  await wait();
+  check(document.documentElement.lang === 'en', 'English language');
+  check(get('#new span').textContent === 'New conversation', 'English button restored');
+  check(get('#input').getAttribute('aria-label') === 'Message to the model', 'English accessibility restored');
+  check(loose.textContent === 'Settings' && message.textContent === 'Settings', 'original content unchanged');
+  return true;
+})()
+'''
+
+
+def patch(action, install, expected=0):
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-File', PATCH / 'Patch.ps1',
+                             '-Action', action, '-InstallDir', install], capture_output=True, timeout=30)
+    for text in (result.stdout, result.stderr):
+        if text:
+            print(text.decode('utf-8', 'replace').strip())
+    assert result.returncode == expected, (action, result.returncode, expected)
+
+
+def smoke(install, suffix):
+    result = subprocess.run([install / 'Freehand.exe'], env={**os.environ, 'FREEHAND_DESKTOP_SMOKE': '1'},
+                            capture_output=True, timeout=55)
+    out = result.stdout.decode('utf-8', 'replace')
+    print(out.strip())
+    if result.stderr:
+        print(result.stderr.decode('utf-8', 'replace').strip())
+    assert result.returncode == 0 and suffix in out, (result.returncode, out)
+
+
+def test(install):
+    manifest = json.loads((PATCH / 'manifest.json').read_bytes())
+    files = manifest['files']
+    for f in files:
+        assert sha((install / f['path']).read_bytes()) == f['original']
+        assert sha((PATCH / 'payload' / f['payload']).read_bytes()) == f['localized']
+    old = (install / ASAR).read_bytes()
+    original_header, original_data = read_asar(old)
+    patch('Install', install)
+    patch('Install', install)
+    patch('Status', install)
+    for f in files:
+        assert sha((install / f['path']).read_bytes()) == f['localized']
+    localized = (install / ASAR).read_bytes()
+    header, data = read_asar(localized)
+    assert contents(original_header['files']['package.json'], original_data) == contents(header['files']['package.json'], data)
+    smoke(install, '"signedIn":true')
+    # Add assertions only to the temporary build. Smoke mode starts with a clean profile and no model credentials.
+    main = contents(header['files']['main.js'], data).decode()
+    instrumented = replace(main, '        const frame = await smokeFrame(win.webContents);',
+        '''        if (Menu.getApplicationMenu().items[0]?.label !== "文件") throw new Error("Chinese native menu");
+        await win.webContents.executeJavaScript(''' + json.dumps(RENDERER_CHECK) + ''');
+        if (Menu.getApplicationMenu().items[0]?.label !== "File") throw new Error("English native menu");
+        console.log("Language switch and original content verified");
+        const frame = await smokeFrame(win.webContents);''')
+    instrumented = replace(instrumented, 'console.error("The desktop smoke check could not capture a rendered page.");',
+                           'console.error(error.message);')
+    try:
+        (install / ASAR).write_bytes(pack(header, data, {'main.js': instrumented.encode()}))
+        smoke(install, 'Language switch and original content verified')
+    finally:
+        (install / ASAR).write_bytes(localized)
+    unusual = install / files[-1]['path']
+    patched = unusual.read_bytes()
+    unusual.write_bytes(patched + b'\n// third-party edit\n')
+    try:
+        patch('Restore', install, expected=1)
+        assert (install / ASAR).read_bytes() == localized
+    finally:
+        unusual.write_bytes(patched)
+    patch('Restore', install)
+    patch('Restore', install)
+    patch('Status', install)
+    for f in files:
+        assert sha((install / f['path']).read_bytes()) == f['original']
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--original-dir', type=Path, default=Path(os.environ['LOCALAPPDATA']) / 'Programs/freehand-desktop')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix='freehand-zh-verify-', ignore_cleanup_errors=True) as tmp:
+        test(shutil.copytree(args.original_dir, Path(tmp) / 'Freehand'))

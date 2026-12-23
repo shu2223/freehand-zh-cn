@@ -1,0 +1,8 @@
+{
+  "resources/app.asar": "200211ad2c00a6705f460b3f0aa92c6861f58bf44564059c5ced32e37db36ff2",
+  "resources/freehand/_internal/freehand/web/i18n.js": "0844314bb65d04dab7ec2a57f89d7637c89f348ba2994999c9bb73def348b393",
+  "resources/freehand/_internal/freehand/web/workbench.js": "7fea98fbcc1a6cea7869e7bed825116177986c73a7f43a786881c4771798e76d",
+  "resources/freehand/_internal/freehand/web/app.js": "a39bf9e03faddf161e272393661f685477a972874c9f1adab11cb2a6a0aa5627",
+  "resources/freehand/_internal/freehand/web/app.css": "eee3d52881a91e453165fd2c7b2a7d9350aaf96d05a0607e09612fc663412354",
+  "resources/freehand/_internal/freehand/web/welcome-motion.js": "3886f1cc84ebff84870b476dba1ba10dd8ef62edce27aa88448da6dab56a1966"
+}

@@ -1,0 +1,34 @@
+name: Source checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check Python sources
+        run: python -m compileall -q source tests
+      - name: Check JavaScript sources
+        shell: pwsh
+        run: |
+          node --check source/desktop-zh.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $js = '(() => { const zh = {}, patterns = []; const translate = () => null;'
+          $files = Get-Content source/web-words.js, source/web-observer.js -Raw
+          ((@($js) + @($files)) -join "`n") | node --check -
+      - name: Check PowerShell installer syntax
+        shell: pwsh
+        run: |
+          $issues = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path freehand-zh-CN-0.1.6/Patch.ps1).Path, [ref]$null, [ref]$issues)
+          if ($issues) { $issues | Out-String | Write-Error }

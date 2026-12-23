@@ -1,0 +1,35 @@
+# Freehand 简体中文补丁
+
+适用于 **Freehand 0.1.6（Windows x64，匹配已验证的构建）** 的非官方汉化补丁。它补齐了桌面菜单、欢迎页、常见更新与恢复提示，以及工作台部分遗漏的翻译。桌面菜单会跟随「设置 → 外观 → 语言」切换。会话内容、模型回复、代码和终端输出不会被翻译。
+
+## 下载、安装与恢复
+
+1. 从 [Releases](https://github.com/shu2223/freehand-zh-cn/releases/latest) 下载 `freehand-zh-CN-0.1.6-win-x64.zip`，完整解压。不要下载旁边 GitHub 自动生成的 `Source code` 压缩包来安装。
+2. 退出 Freehand，双击 `Install.cmd`，成功后重新打开。未设置过语言时默认使用简体中文；已选择英文的用户可以到 **Settings → Appearance → Language → 简体中文** 切换。
+3. 如需恢复原版，退出 Freehand，双击 `Restore.cmd` 后重新打开。
+
+如果桌面菜单已变化而工作台仍是原样，请等任务结束并关闭集成终端，再到「设置 → 关于」重启本地服务。更多说明见[安装指南](freehand-zh-CN-0.1.6/README.md)。
+
+**兼容性：** 同为 `0.1.6` 的不同构建也可能不兼容。补丁会检查 [SHA-256 文件指纹](source/originals.json)，备份原件，并拒绝覆盖未知构建。不提供 Freehand 本体或安装器；不支持 macOS、Linux 或其他版本。补丁不修改 `.freehand` 下的会话、凭据或项目文件。
+
+## 维护与贡献
+
+- `source/desktop-zh.cjs`：桌面词条；`source/web-words.js` 和 `source/web-observer.js`：网页补译和语言切换逻辑。
+- `source/build.py`：从已验证的原版安装生成资源和校验清单；`source/package.py`：生成 Release 压缩包及校验值。
+- `freehand-zh-CN-0.1.6/`：安装、恢复脚本和用户说明。构建产物不提交到 Git。
+
+在 Windows 上使用 Python 3.10+，保留一份未修改且指纹匹配的 Freehand 安装，然后在仓库根目录运行：
+
+```powershell
+python source/build.py
+python tests/verify.py
+python source/package.py
+```
+
+非默认安装位置可为构建脚本传入 `--install "D:\Apps\Freehand"`、为测试脚本传入 `--original-dir "D:\Apps\Freehand"`。测试会复制程序并使用隔离的临时配置，校验安装、双语切换、不翻译会话内容、未知构建保护和原样回滚，不调用模型服务。
+
+欢迎通过 [Issues](https://github.com/shu2223/freehand-zh-cn/issues) 提交漏译或兼容问题。请注明 Freehand 版本、界面位置和原文，不要附上凭据、会话或未脱敏的日志。适配新版本时，请重新核对界面、资源指纹和恢复流程，而不是跳过校验。
+
+## 许可
+
+本补丁采用 [MIT 许可证](LICENSE)。保留 [microsoft/FreeHand](https://github.com/microsoft/FreeHand) 的版权及[第三方声明](freehand-zh-CN-0.1.6/THIRD_PARTY_NOTICES.md)。本项目与 Microsoft 无隶属或背书关系。
