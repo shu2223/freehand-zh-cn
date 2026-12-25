@@ -111,7 +111,7 @@ index 00b6ad847245af2063b953769af0b8c43e435795..527765ee01cda3b2979239170208068d
              if len(lines) > MAX_OUTPUT_LINES:
                  half = MAX_OUTPUT_LINES // 2
 diff --git a/src/freehand/runtime/agent.py b/src/freehand/runtime/agent.py
-index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3339ea7ad 100755
+index edab50e409d761ed624e483bd63f1dee0e4b2ac2..dd31936e9a8b28730eff2e81d0983c36c1dcfa53 100755
 --- a/src/freehand/runtime/agent.py
 +++ b/src/freehand/runtime/agent.py
 @@ -206,6 +206,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
@@ -216,7 +216,7 @@ index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3
          if self.cfg.get("progress_updates") is True:
              self.prompt += _progress.PROMPT
 
-@@ -1583,18 +1622,115 @@ class Agent:
+@@ -1583,18 +1622,159 @@ class Agent:
      def out_path(self, k: int) -> Path:
          return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
@@ -230,19 +230,63 @@ index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3
 +        return self.cfg.get("tool_metrics", self.cfg.get("persistent_exec")) is True
 +
 +    def _record_tool(self, name: str, args: Any, k: int, batch: int, started: float, result: str,
-+                     response: dict[str, Any]) -> None:
++                     response: dict[str, Any], patterns: _trace.ToolPatterns) -> bool:
 +        if not self._tool_metrics():
-+            return
++            return False
 +        fields = result.metrics if isinstance(result, _ToolResult) else {"status": "invalid"}
 +        # Usage belongs to the whole response. The report counts it once, even across multiple tools.
 +        output = (response.get("usage") or {}).get("output_tokens")
 +        latency = response.get("_latency_s")
-+        self.trace.tool(name, args, request=self._req, turn=self.meta["turn"], index=k, batch_size=batch,
-+                        model_output_tokens=output if type(output) is int else None,
-+                        model_ms=round(latency * 1000) if type(latency) in (int, float) else None,
-+                        model=base_model(self.cfg.get("model")), provider=self.provider.name,
-+                        persistent_exec=self.cfg.get("persistent_exec") is True,
-+                        duration_ms=round((time.monotonic() - started) * 1000), **fields)
++        return self.trace.tool(name, args, patterns=patterns, request=self._req, turn=self.meta["turn"],
++                               index=k, batch_size=batch, model_output_tokens=output if type(output) is int else None,
++                               model_ms=round(latency * 1000) if type(latency) in (int, float) else None,
++                               model=base_model(self.cfg.get("model")), provider=self.provider.name,
++                               persistent_exec=self.cfg.get("persistent_exec") is True,
++                               duration_ms=round((time.monotonic() - started) * 1000), **fields)
++
++    def _dispatch_tools(self, calls: list[dict[str, Any]], resp: dict[str, Any], patterns: _trace.ToolPatterns) -> None:
++        dispatched = written = 0
++        try:
++            for k, call in enumerate(calls, 1):
++                self._check_cancel()
++                name = call.get("name")
++                try:
++                    args = json.loads(call.get("arguments") or "{}")
++                except json.JSONDecodeError as exc:
++                    args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
++                else:
++                    result = call.get("invalid") or invalid_arguments(name, args)
++                self.meta["tool_calls"] += 1
++                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))
++                dispatched = k
++                # output: where a bash command's output is being written, for a display to show it as it comes
++                self.observe("tool_start", name=name, args=args,
++                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
++                started = time.monotonic()
++                try:
++                    if result is None:
++                        if name == "bash":
++                            result = self.tool_bash(args, k)
++                        elif name == "interact":
++                            result = self.tool_interact(args, k)
++                        else:
++                            result = _ToolResult(f"unknown tool {name}", "unknown_tool")
++                except (Cancelled, KeyboardInterrupt):
++                    stopped = _ToolResult("", "cancelled")
++                    written += self._record_tool(name, args, k, len(calls), started, stopped, resp, patterns)
++                    raise
++                except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
++                    message = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
++                    result = _ToolResult(message, "error")
++                    self.journal("tool_error", tool=name, error=message[:3000])
++                written += self._record_tool(name, args, k, len(calls), started, result, resp, patterns)
++                result = str(result)
++                self.items.append(self.provider.tool_result(call.get("call_id"), result))
++                self.observe("tool_end", name=name, args=args, result=result)
++        finally:
++            # A stop between calls leaves no tool outcome for the rest of the response.
++            if self._tool_metrics():
++                self.trace.tool_batch(self.meta["turn"], self._req, len(calls), dispatched, written)
 +
 +    def tool_interact(self, args: dict[str, Any], k: int) -> str:
 +        if self.cfg.get("persistent_exec") is not True:
@@ -339,7 +383,7 @@ index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3
              return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
          cwd = self.cfg.get("workdir") or "/app"
          Path(cwd).mkdir(parents=True, exist_ok=True)
-@@ -1604,13 +1740,18 @@ class Agent:
+@@ -1604,13 +1784,18 @@ class Agent:
          if self.pre_bash_hook:
              blocked = self.pre_bash_hook(cmd)
              if blocked:
@@ -360,7 +404,7 @@ index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3
          with open(outfile, "wb") as f:
              f.write(f"$ {cmd}\n".encode())
              f.flush()
-@@ -1659,7 +1800,10 @@ class Agent:
+@@ -1659,7 +1844,10 @@ class Agent:
          self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
          shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
          tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
@@ -372,7 +416,7 @@ index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3
 
      def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
          deadline = time.monotonic() + timeout
-@@ -1802,7 +1946,10 @@ class Agent:
+@@ -1802,7 +1990,10 @@ class Agent:
                           f"api={self.cfg['api_base']}")
              else:
                  self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
@@ -384,7 +428,7 @@ index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3
              self.finish(status, summary)
              return 1 if status in ("error", "stopped_usage_limit") else 0
 
-@@ -1840,6 +1987,7 @@ class Agent:
+@@ -1840,6 +2031,7 @@ class Agent:
              except (Cancelled, KeyboardInterrupt):
                  # Saved while the lock is still held: once it is free another process may start a turn, and a save
                  # from here after that would put this process's older transcript over that turn's.
@@ -392,41 +436,68 @@ index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3
                  (on_cancel or self.interrupted)()
                  raise
              self.meta["status"] = "idle" if status in ("replied", "done") else status
-@@ -2036,17 +2184,24 @@ class Agent:
-                 # output: where a bash command's output is being written, for a display to show it as it comes
-                 self.observe("tool_start", name=name, args=args,
-                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
+@@ -1869,6 +2061,7 @@ class Agent:
+         self._interactive = interactive
+         # Keep session-wide turn numbers while giving each run its own loop budget.
+         start_turn = self.meta["turn"]
++        patterns = _trace.ToolPatterns()
+         empty_replies = 0
+         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
+         rollback: tuple[list[dict[str, Any]], bool] | None = None
+@@ -1887,6 +2080,7 @@ class Agent:
+                 self.save_transcript()
+             self.flush_notes()
+             for text, images in self.take_pending():
++                patterns = _trace.ToolPatterns()
+                 message = self.provider.user([{"type": "input_text", "text": text}, *images])
+                 self.items.append(message)
+                 if rollback is not None:  # A message arrived while the forced summary was running.
+@@ -1985,6 +2179,7 @@ class Agent:
+             self.edited_pending = False      # the API accepted what we sent
+             if resp.get("_steered"):
+                 self.steered(list(resp["_steered"]))
++                patterns = _trace.ToolPatterns()
+             self.account(resp)
+             rollback = None
+             if checkpoint is not None:
+@@ -2022,33 +2217,8 @@ class Agent:
+                 self.journal("assistant", text=reply)
+             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
+                 self.journal("input_transformations", entries=resp["input_transformations"])
+-            for k, call in enumerate(calls, 1):
+-                self._check_cancel()
+-                name = call.get("name")
+-                try:
+-                    args = json.loads(call.get("arguments") or "{}")
+-                except json.JSONDecodeError as exc:
+-                    args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
+-                else:
+-                    result = call.get("invalid") or invalid_arguments(name, args)
+-                m["tool_calls"] += 1
+-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
+-                # output: where a bash command's output is being written, for a display to show it as it comes
+-                self.observe("tool_start", name=name, args=args,
+-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
 -                if result is None:
 -                    try:
-+                started = time.monotonic()
-+                try:
-+                    if result is None:
-                         if name == "bash":
-                             result = self.tool_bash(args, k)
-+                        elif name == "interact":
-+                            result = self.tool_interact(args, k)
-                         else:
+-                        if name == "bash":
+-                            result = self.tool_bash(args, k)
+-                        else:
 -                            result = f"unknown tool {name}"
 -                    except Cancelled:
 -                        raise
 -                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
 -                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
 -                        self.journal("tool_error", tool=name, error=result[:3000])
-+                            result = _ToolResult(f"unknown tool {name}", "unknown_tool")
-+                except (Cancelled, KeyboardInterrupt):
-+                    self._record_tool(name, args, k, len(calls), started, _ToolResult("", "cancelled"), resp)
-+                    raise
-+                except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
-+                    message = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-+                    result = _ToolResult(message, "error")
-+                    self.journal("tool_error", tool=name, error=message[:3000])
-+                self._record_tool(name, args, k, len(calls), started, result, resp)
-+                result = str(result)
-                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                 self.observe("tool_end", name=name, args=args, result=result)
+-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
+-                self.observe("tool_end", name=name, args=args, result=result)
++            if calls:
++                self._dispatch_tools(calls, resp, patterns)
              # The next disposable session imports the new tool output too. Keep this estimate out of billing.
+             if calls and self.cfg.get("provider") == _providers.COPILOT:
+                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
 diff --git a/src/freehand/runtime/calltrace.py b/src/freehand/runtime/calltrace.py
-index 550e9753050ac4306cad4c2d4fa0f66c78029bdf..fbb3da2edec53e8ec478ec4308d8c98ecc18d577 100644
+index 550e9753050ac4306cad4c2d4fa0f66c78029bdf..58552c585b0ab1766ce71bdcdcec398c2c04f045 100644
 --- a/src/freehand/runtime/calltrace.py
 +++ b/src/freehand/runtime/calltrace.py
 @@ -1,7 +1,7 @@
@@ -438,12 +509,13 @@ index 550e9753050ac4306cad4c2d4fa0f66c78029bdf..fbb3da2edec53e8ec478ec4308d8c98e
 
      blobs.jsonl      every distinct JSON value once, keyed by the sha256 of its JSON: {"h": ..., "v": ...}
      requests.jsonl   per attempt to call the model, a request line and then its outcome:
-@@ -22,12 +22,16 @@ back under `key`; the list is the first `keep` items of the previous request's l
+@@ -22,12 +22,17 @@ back under `key`; the list is the first `keep` items of the previous request's l
  the usual append-only growth therefore cost a few hashes per call, and the transcript's items are stored once however
  often they are sent. `sha` is the sha256 of json.dumps(request), the bytes sent over HTTP, so rebuild() can be checked.
 
 +With tool metrics enabled, tools.jsonl holds one content-free outcome per dispatched tool call. It is independent
-+of the request log, so a usage report never has to open prompts, commands or results.
++of the request log, so a usage report never has to open prompts, commands or results. tool-batches.jsonl records
++how many calls each response proposed, dispatched and wrote, even when a stop prevented dispatch.
 +
  Nothing here is shown to the model; the record only grows (resumed sessions continue it).
  """
@@ -455,7 +527,7 @@ index 550e9753050ac4306cad4c2d4fa0f66c78029bdf..fbb3da2edec53e8ec478ec4308d8c98e
  import time
  from pathlib import Path
  from typing import Any, Iterator
-@@ -44,6 +48,41 @@ def trace_dir(root: Path) -> Path:
+@@ -44,6 +49,128 @@ def trace_dir(root: Path) -> Path:
      return root.parent / f".{root.name}.trace"
 
 
@@ -490,6 +562,93 @@ index 550e9753050ac4306cad4c2d4fa0f66c78029bdf..fbb3da2edec53e8ec478ec4308d8c98e
 +    return "input" if text else "poll"
 +
 +
++# Leading operation only. Do not extract arbitrary arguments, filenames or executable names as labels.
++BEHAVIORS = ("read", "search", "edit", "environment", "dependencies", "test", "build", "status", "diagnose",
++             "script", "other")
++
++
++def command_behavior(command: Any) -> str:
++    if not isinstance(command, str):
++        return "other"
++    head = command.lstrip()[:1024].lower()
++    # Recognize common shell launchers but never evaluate shell syntax or search the whole command for keywords.
++    head = re.sub(r"^(?:exec |command |uv run (?:--(?:no-sync|offline|frozen) )*)", "", head)
++    shell = re.match(r"^(?:powershell|pwsh)(?:\.exe)?(?: -(?:noprofile|noninteractive|nologo|executionpolicy \w+))*"
++                     r" -(?:command|c)\s+[\"']?\s*", head)
++    if shell:
++        head = head[shell.end():].lstrip("&{ ")
++        # PowerShell commonly sets console encoding and error policy before the operation of interest.
++        for _ in range(4):
++            head = re.sub(r"^(?:\[console\]::(?:output|input)encoding|\$(?:outputencoding|erroractionpreference))"
++                          r"\s*=[^;\n]*[;\n]\s*", "", head)
++        head = re.sub(r"^\$\w+\s*=\s*", "", head)
++    else:
++        head = re.sub(r"^(?:bash|sh|zsh) -l?c\s+[\"']?\s*", "", head)
++    head = re.split(r"[;|&\n]", head, 1)[0].strip()
++    words = head.split()
++    if not words:
++        return "other"
++    name = words[0].strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
++    args = " ".join(words[1:]).rstrip("'\"")
++    if re.fullmatch(r"(?:py|python[0-9.]*)", name) and args.startswith("-m "):
++        name, _, args = args[3:].partition(" ")
++    if name in ("sed", "gsed") and re.search(r"(?:^|\s)-(?:i|\S*i\b|-in-place)", args):
++        return "edit"
++    if name in ("cat", "sed", "gsed", "head", "tail", "less", "more", "wc", "nl", "type", "get-content", "gc"):
++        return "read"
++    if name in ("rg", "grep", "find", "fd", "ag", "findstr", "select-string", "ls", "dir", "get-childitem"):
++        return "search"
++    if name in ("apply_patch", "patch", "tee", "cp", "mv", "rm", "mkdir", "touch", "set-content", "add-content",
++                "out-file", "new-item", "remove-item", "copy-item", "move-item"):
++        return "edit"
++    if name in ("pwd", "cd", "env", "printenv", "which", "where", "uname", "export", "set", "get-command",
++                "get-location", "set-location") or args in ("--version", "-v"):
++        return "environment"
++    if name == "git":
++        sub = args.partition(" ")[0]
++        if sub in ("status", "diff", "log", "show", "rev-parse", "branch", "ls-files"):
++            return "status"
++        if sub == "grep":
++            return "search"
++    if name in ("ps", "top", "lsof", "netstat", "tasklist", "get-process", "get-service", "df", "du", "stat",
++                "get-ciminstance", "get-wmiobject", "test-path", "get-item"):
++        return "diagnose"
++    if name in ("pytest", "unittest", "pyflakes", "ruff", "mypy", "eslint", "vitest", "jest", "ctest"):
++        return "test"
++    if name in ("npm", "pnpm", "yarn", "go", "cargo", "dotnet", "uv", "pip", "pip3", "make"):
++        if re.match(r"(?:run )?(?:test|check|lint)(?:[: \-]|$)", args):
++            return "test"
++        if re.match(r"(?:pip )?(?:install|ci|add|sync|restore|uninstall|update)(?: |$)", args):
++            return "dependencies"
++        if re.match(r"(?:run )?(?:build|compile|publish)(?:[: \-]|$)", args):
++            return "build"
++    if name in ("build", "make", "cmake", "ninja", "gcc", "clang", "javac", "msbuild"):
++        return "build"
++    if shell or name in ("py", "node", "ruby", "powershell", "pwsh", "bash", "sh", "zsh") or name.startswith("python"):
++        return "script"
++    return "other"
++
++
++class ToolPatterns:
++    """One user submission. Only a previous call's coordinates leave memory, never a command or its digest."""
++
++    def __init__(self) -> None:
++        self.task = 0
++        self.seen: dict[tuple[str, bytes], str] = {}
++
++    def observe(self, action: str, command: Any, turn: int, index: int) -> dict[str, Any]:
++        self.task = self.task or turn
++        fields: dict[str, Any] = {"task": self.task}
++        if action in ("bash", "launch"):
++            fields["behavior"] = command_behavior(command)
++            if isinstance(command, str) and command.strip():
++                key = action, hashlib.sha256(command.encode("utf-8", "surrogatepass")).digest()
++                if key in self.seen:
++                    fields["previous"] = self.seen[key]
++                self.seen[key] = f"{turn}:{index}"
++        return fields
++
++
 +def metric_model(name: Any) -> str:
 +    return name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) else "unknown"
 +
@@ -497,11 +656,11 @@ index 550e9753050ac4306cad4c2d4fa0f66c78029bdf..fbb3da2edec53e8ec478ec4308d8c98e
  def _json(v: Any) -> str:
      return json.dumps(v, ensure_ascii=False, separators=(",", ":"))   # key order kept: a rebuilt request is exact
 
-@@ -124,6 +163,37 @@ class Trace:
+@@ -124,6 +251,44 @@ class Trace:
                       "removed": [h for h in before if h not in in_after], "added": [h for h in after if h not in in_before],
                       "after": after})
 
-+    def tool(self, name: str, args: Any, *, model: str, **fields: Any) -> None:
++    def tool(self, name: str, args: Any, *, model: str, patterns: ToolPatterns, **fields: Any) -> bool:
 +        """Only fixed labels and measurements: even a tool name or session_id can be arbitrary model text."""
 +        args = args if isinstance(args, dict) else {}
 +        if name == "bash":
@@ -514,23 +673,30 @@ index 550e9753050ac4306cad4c2d4fa0f66c78029bdf..fbb3da2edec53e8ec478ec4308d8c98e
 +            fields["input_chars"] = len(text) if isinstance(text, str) else 0
 +        else:
 +            name = "unknown"
-+        self._metric("tools.jsonl", model=metric_model(model), tool=name, action=tool_action(name, args), **fields)
++        action = tool_action(name, args)
++        fields.update(patterns.observe(action, args.get("command"), fields["turn"], fields["index"]))
++        return self._metric("tools.jsonl", model=metric_model(model), tool=name, action=action, **fields)
++
++    def tool_batch(self, turn: int, request: int | None, proposed: int, dispatched: int, written: int) -> None:
++        self._metric("tool-batches.jsonl", turn=turn, request=request, proposed=proposed,
++                     dispatched=dispatched, written=written)
 +
 +    def terminal_exit(self, terminal: str, status: str, exit_code: int, lifetime_ms: int) -> None:
 +        # A program can finish between calls, even if the model never polls it again.
 +        self._metric("terminal-exits.jsonl", terminal=terminal, status=status, exit_code=exit_code,
 +                     lifetime_ms=lifetime_ms)
 +
-+    def _metric(self, file: str, **fields: Any) -> None:
++    def _metric(self, file: str, **fields: Any) -> bool:
 +        record = {"ts": round(time.time(), 3), **fields}
 +        path = self.dir / file
 +        try:
 +            if path.is_symlink():
-+                return
++                return False
 +            with open(path, "a", encoding="utf-8") as f:
 +                f.write(_json(record) + "\n")
 +        except OSError:
-+            pass  # optional diagnostics must not lose the tool result or mask a cancellation
++            return False  # optional diagnostics must not lose the tool result or mask a cancellation
++        return True
 +
      def _write(self, rec: dict[str, Any]) -> None:
          with open(self.requests, "a", encoding="utf-8") as f:
@@ -639,7 +805,7 @@ index d5286c3509b02bbfbddbc3ba63adeebed1f01a0f..489a937b27a38f40a9769f85b787929b
          elif kind == "transcript_edit" and ev.get("viewed"):
              from freehand.ui import viewed_note
 diff --git a/src/freehand/stats.py b/src/freehand/stats.py
-index c05f186a773851fefbaaa30c27032521cb7a55c1..78e6a0ac9fcd15e5e9ce3579a1587ffcc2818e49 100644
+index c05f186a773851fefbaaa30c27032521cb7a55c1..cd2f4dbbe4adcd6026b886fa530cdf36ff289cec 100644
 --- a/src/freehand/stats.py
 +++ b/src/freehand/stats.py
 @@ -1,4 +1,4 @@
@@ -666,16 +832,36 @@ index c05f186a773851fefbaaa30c27032521cb7a55c1..78e6a0ac9fcd15e5e9ce3579a1587ffc
  from freehand.runtime.agent import PRICING, base_model, cached_pricing
 
 
-@@ -61,7 +64,7 @@ def _lines(path: Path) -> Iterable[dict[str, Any]]:
+@@ -55,16 +58,24 @@ def estimate(model: str | None, inp: int, cached: int, written: int, out: int) -
+             + out * pr["output"])
+
+
+-def _lines(path: Path) -> Iterable[dict[str, Any]]:
++def _lines(path: Path, issues: Counter | None = None) -> Iterable[dict[str, Any]]:
+     try:
++        if issues is not None and not path.is_file():
++            if path.exists():
++                issues["read_errors"] += 1
++            return
+         with open(path, encoding="utf-8", errors="replace") as f:
              for line in f:
                  try:
                      yield json.loads(line)
 -                except ValueError:
+-                    continue
+-    except OSError:
 +                except (ValueError, RecursionError):
-                     continue
-     except OSError:
++                    if issues is not None:
++                        issues["invalid_rows"] += 1
++    except FileNotFoundError:
          return
-@@ -149,3 +152,62 @@ def report(by: dict[str, Totals], by_model: bool) -> list[str]:
++    except OSError:
++        if issues is not None:
++            issues["read_errors"] += 1
+
+
+ def freehand(since: float, by: dict[str, Totals]) -> None:
+@@ -149,3 +160,86 @@ def report(by: dict[str, Totals], by_model: bool) -> list[str]:
          rows.append(f"{name:{width}}  {len(g.sessions):>8}  {g.calls:>6}  {g.input / 1e6:>7.2f}M  {cached:>6}  "
                      f"{g.output / 1e6:>7.3f}M  {cost}")
      return rows
@@ -690,7 +876,8 @@ index c05f186a773851fefbaaa30c27032521cb7a55c1..78e6a0ac9fcd15e5e9ce3579a1587ffc
 +    pipe_launches: int = 0
 +
 +    def add(self, event: dict[str, Any]) -> None:
-+        self.durations.append(event["duration_ms"])
++        if event.get("duration_ms") is not None:
++            self.durations.append(event["duration_ms"])
 +        self.outcomes[event["status"]] += 1
 +        if empty_poll(event):
 +            self.empty_polls += 1
@@ -702,29 +889,52 @@ index c05f186a773851fefbaaa30c27032521cb7a55c1..78e6a0ac9fcd15e5e9ce3579a1587ffc
 +    def summary(self) -> dict[str, Any]:
 +        times = sorted(self.durations)
 +        n = len(times)
-+        return {"calls": n, "p50_ms": times[math.ceil(n * 0.5) - 1], "p95_ms": times[math.ceil(n * 0.95) - 1],
++        return {"calls": sum(self.outcomes.values()), "p50_ms": times[math.ceil(n * 0.5) - 1] if n else None,
++                "p95_ms": times[math.ceil(n * 0.95) - 1] if n else None,
 +                "empty_polls": self.empty_polls, "truncated": self.truncated,
 +                "pipe_launches": self.pipe_launches, "outcomes": dict(self.outcomes)}
 +
 +
 +def empty_poll(event: dict[str, Any]) -> bool:
-+    return event["action"] == "poll" and event["status"] == "running" and event.get("output_chars") == 0
++    return (event["action"] == "poll" and event["status"] == "running"
++            and type(event.get("output_chars")) is int and event["output_chars"] == 0)
 +
 +
-+def tool_events(d: Path, since: float) -> Iterable[dict[str, Any]]:
++def tool_key(row: dict[str, Any]) -> tuple[int, int] | None:
++    turn, index = row.get("turn"), row.get("index")
++    if type(turn) is int and type(index) is int and 0 < turn < 2**53 and 0 < index < 2**53:
++        return turn, index
++    return None
++
++
++def tool_events(d: Path, since: float, issues: Counter | None = None) -> Iterable[dict[str, Any]]:
 +    path = calltrace.trace_dir(d) / "tools.jsonl"
-+    if not d.is_dir() or not path.is_file() or path.is_symlink():
++    if not d.is_dir() or any(p.is_symlink() for p in (d, path.parent, path)):
 +        return
-+    for ev in _lines(path):
-+        if not isinstance(ev, dict) or type(ev.get("ts")) not in (float, int) or not since <= ev["ts"] < 1e11:
++    if issues is None and not path.is_file():
++        return
++    seen = set()
++    for ev in _lines(path, issues):
++        if not isinstance(ev, dict) or type(ev.get("ts")) not in (float, int) or not 0 <= ev["ts"] < 1e11:
++            if issues is not None:
++                issues["invalid_rows"] += 1
++            continue
++        if ev["ts"] < since:
 +            continue
 +        action, status, ms = ev.get("action"), ev.get("status"), ev.get("duration_ms")
-+        if action not in ("bash", "launch", "input", "poll", "close", "interrupt", "unknown"):
++        if (action not in ("bash", "launch", "input", "poll", "close", "interrupt", "unknown")
++                or type(ms) is not int or not 0 <= ms < 2**53
++                or not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,32}", status)):
++            if issues is not None:
++                issues["invalid_rows"] += 1
 +            continue
-+        if type(ms) is not int or not 0 <= ms < 2**53:
-+            continue
-+        if not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,32}", status):
-+            continue
++        key = tool_key(ev)
++        if key is not None:
++            if key in seen:
++                if issues is not None:
++                    issues["duplicates"] += 1
++                continue
++            seen.add(key)
 +        yield ev
 +
 +

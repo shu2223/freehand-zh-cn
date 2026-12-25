@@ -88,6 +88,8 @@ def test_join_scoped_to_session_whole_batches_only_and_program_restarts(tmp_path
     assert t['empty'] == 6 and t['empty_responses'] == 2 and t['empty_tokens'] == 34 and t['model_ms'] == 390
     assert t['timeouts'] == 1 and t['multi_input'] == 0
     assert report['waits'] == [{'ms': 500, 'polls': 8, 'empty': 6}]
+    polls = next(b for b in report['behaviors'] if b['behavior'] == 'poll')
+    assert polls['sessions'] == 2 and polls['peak_session_calls'] == 4
     assert {p['status'] for p in report['processes']} == {'ok', 'timeout'}
     assert report['families'][0]['repeat_starts'] == 1
     assert report['families'][0]['empty_tokens'] == 34
@@ -181,3 +183,153 @@ def test_multi_process_response_is_not_charged_to_each_terminal(tmp_path):
     first, second = sorted(report['processes'], key=lambda r: r['index'])
     assert 'output_tokens' not in first
     assert second['output_tokens'] == second['empty_tokens'] == 17
+
+
+@pytest.mark.parametrize('command,category', [
+    ('cat private-file | grep pytest', 'read'), ('sed -i s/old/new/ file', 'edit'), ('rg private', 'search'),
+    ('uv run --no-sync python -m pytest -q', 'test'), ('npm run build', 'build'), ('git diff', 'status'),
+    ('powershell.exe -NoProfile -NonInteractive -Command "[Console]::OutputEncoding = [Text.Encoding]::UTF8; '
+     '$items=Get-ChildItem ."', 'search'), ('pwsh -NoProfile -Command "Get-Process"', 'diagnose'),
+    ('python -m pip install private-package', 'dependencies'), ('pwd && echo data', 'environment'),
+    ('echo "cat private-file"', 'other'), ('private-program', 'other'), (None, 'other')])
+def test_behavior_uses_fixed_leading_operations(command, category):
+    assert calltrace.command_behavior(command) == category
+
+
+def test_native_patterns_scope_retries_to_one_submission_and_never_copy_commands(tmp_path, monkeypatch):
+    def command(i):
+        return call('bash', i, command='cat private-sample')
+
+    server = FakeResponses([[command(1), command(2)], [command(3)], [command(4)], [say('ok')],
+                            [command(5)], [say('done')]])
+    results = iter([1, 1, 1, 0, 0])
+
+    def execute(args, k):
+        code = next(results)
+        return agent._ToolResult('constant', 'nonzero' if code else 'ok', exit_code=code, output_chars=0)
+
+    try:
+        d = session.create(tmp_path, interactive=True, overrides={'api_base': server.url, 'tool_metrics': True})
+        a = agent.Agent(d)
+        a.start()
+        monkeypatch.setattr(a, 'tool_bash', execute)
+        assert a.submit('first') == ('replied', 'ok')
+        assert a.submit('second') == ('replied', 'done')
+    finally:
+        server.close()
+    trace = calltrace.trace_dir(d)
+    for file in ('tools.jsonl', 'tool-batches.jsonl'):
+        assert 'private-sample' not in (trace / file).read_text(encoding='utf-8')
+    rows = [json.loads(line) for line in (trace / 'tools.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert [r.get('previous') for r in rows] == [None, '1:1', '1:2', '2:1', None]
+    assert [r['task'] for r in rows] == [1, 1, 1, 1, 5]
+    report = toolstats.analyze(7)
+    assert 'journal' not in report['quality'] and 'private-sample' not in json.dumps(report)
+    group, = report['behaviors']
+    assert group['behavior'] == 'read' and group['calls'] == group['no_output'] == 5
+    assert group['repeats'] == 3 and group['retries'] == 2 and group['retry_ok'] == group['same_failure'] == 1
+    assert group['output_tokens'] == 200
+    chain = report['recovery']
+    assert chain['longest_streak'] == 2 and chain['chains'] == chain['followed_by_ok'] == 1
+    assert chain['output_tokens'] == 100 and chain['measured'] == 1
+    assert report['dispatch'] == dict(batches=4, proposed=5, dispatched=5, written=5, undispatched=0, write_failures=0)
+    checked = toolstats.analyze(7, history=True)
+    assert checked['quality']['journal'] == checked['quality']['matched'] == 5
+    assert checked['behaviors'] == report['behaviors']
+
+
+def test_partial_dispatch_and_missing_write_are_visible_even_with_no_metrics(tmp_path, monkeypatch):
+    server = FakeResponses([[call('bash', i, command='private-text') for i in (1, 2, 3)],
+                            [call('bash', 4, command='true')], [say('done')]])
+    try:
+        d = session.create(tmp_path, interactive=True, overrides={'api_base': server.url, 'tool_metrics': True})
+        a = agent.Agent(d)
+        a.start()
+
+        def stop(*args):
+            raise agent.Cancelled()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(a, 'tool_bash', stop)
+            with pytest.raises(agent.Cancelled):
+                a.submit('stop')
+        report = toolstats.analyze(7)
+        assert report['dispatch']['undispatched'] == 2 and report['dispatch']['dispatched'] == 1
+        assert report['total']['calls'] == report['total']['incomplete_batches'] == 1
+        assert report['actions'][0]['outcomes'] == {'cancelled': 1}
+        path = a.trace.dir / 'tools.jsonl'
+        path.unlink()
+        path.mkdir()
+        assert a.submit('go') == ('replied', 'done')
+    finally:
+        server.close()
+    report = toolstats.analyze(7)
+    assert not report['total']['calls'] and report['quality']['read_errors'] == 1
+    assert report['dispatch'] == dict(batches=2, proposed=4, dispatched=2, written=1, undispatched=2, write_failures=1)
+    assert 'private-text' not in json.dumps(report)
+    assert toolstats.analyze(7, True)['total']['historical'] == 2
+
+
+def test_quality_counts_bad_rows_and_distinguishes_mixed_batches(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    trace = calltrace.trace_dir(d)
+    old = time.time() - 3 * 86400
+    first = event(1, 'bash', task=1, behavior='read', status='ok', batch_size=2)
+    log(trace / 'tools.jsonl', first, first, event(1, 'bash', task=1, index=2, batch_size=2, behavior='search'),
+        event(2, 'bash', behavior='private-text', status='private_status', duration_ms=0),
+        event(3, 'bash', ts=old), event(4, 'bash', duration_ms=-1), None)
+    with (trace / 'tools.jsonl').open('a', encoding='utf-8') as f:
+        f.write('{"cut":')
+    batch = dict(ts=time.time(), turn=1, proposed=2, dispatched=2, written=2)
+    log(trace / 'tool-batches.jsonl', batch, batch, dict(batch, ts=old, turn=2), dict(batch, written=4))
+    report = toolstats.analyze(1)
+    q = report['quality']
+    assert q['native'] == report['total']['calls'] == 3 and q['duplicates'] == q['duplicate_batches'] == 1
+    assert q['invalid_rows'] == 4 and q['missing_behavior'] == q['unobserved'] == 1
+    assert report['dispatch']['proposed'] == 2 and report['total']['output_tokens'] == 34
+    assert q['mixed_behavior_tokens'] == 17 and 'private' not in json.dumps(report)
+    assert sum(b.get('output_tokens', 0) for b in report['behaviors']) == 17
+
+
+def test_partial_history_does_not_invent_delivery_empty_polls_or_timings(tmp_path):
+    d = session.create(tmp_path, interactive=True, overrides={'tool_metrics': True})
+    trace = calltrace.trace_dir(d)
+    now = time.time()
+    log(trace / 'requests.jsonl', dict(kind='request', ts=now - 1))
+    for turn, args in enumerate([dict(command='cat private-file', interactive=True), dict(input='private-input'),
+                                 dict(input='private-input'), {}], 1):
+        if turn != 1:
+            args['session_id'] = 'abcde1234567'
+        log(d / 'log' / 'journal.jsonl', dict(ts=now, kind='model_call', request=turn, request_model='test'),
+            dict(ts=now, kind='tool_call', turn=turn, tool='bash' if turn == 1 else 'interact', args=json.dumps(args)),
+            dict(ts=now, kind='tool_result', terminal_status='[session_id=abcde1234567, 0.1s]'))
+    log(trace / 'tools.jsonl', event(1, 'launch', program='other', model_output_tokens=None))
+    before = toolstats.analyze(7)
+    assert before['quality']['native'] == before['quality']['missing_behavior'] == 1
+    assert before['dispatch'] is None and 'journal' not in before['quality']
+    report = toolstats.analyze(7, True)
+    q, t = report['quality'], report['total']
+    assert q['native'] == q['matched'] == 1 and q['journal'] == 4 and t['historical'] == 3
+    assert t['multi_input'] == t['empty'] == 0 and t['possible_multi_input'] == 1
+    assert q['missing_duration'] == 3 and q['unknown_delivery'] == report['processes'][0]['uncertain_inputs'] == 2
+    assert next(r for r in report['actions'] if r['action'] == 'input')['p50_ms'] is None
+    assert 'private' not in json.dumps(report)
+
+
+def test_chains_break_on_gaps_partial_data_and_task_boundaries(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    start = time.time() - 100
+
+    def row(turn, status, task=1, **fields):
+        return event(turn, 'bash', status=status, task=task, ts=start + turn, **fields)
+
+    log(calltrace.trace_dir(d) / 'tools.jsonl', row(1, 'error'), row(2, 'ok', task=2, previous='1:1'),
+        row(3, 'timeout', task=2), row(5, 'ok', task=2), row(6, 'nonzero', task=6),
+        row(7, 'ok', task=6, batch_size=2), row(8, 'ok', task=6), row(9, 'invalid', task=9),
+        row(10, 'running', task=9, model_output_tokens=None), row(11, 'ok', task=9),
+        event(12, 'interrupt', status='nonzero', task=9, ts=start + 12))
+    result = toolstats.analyze(7)
+    r = result['recovery']
+    assert r['chains'] == 4 and r['nonzero_only'] == r['followed_by_ok'] == 1
+    assert r['elapsed_ms'] == 2000 and not r['measured'] and 'output_tokens' not in r
+    assert all(not b.get('retries') for b in result['behaviors'])

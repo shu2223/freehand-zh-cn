@@ -108,6 +108,7 @@ def test_no_metrics_in_original_mode_or_after_opt_out(tmp_path, options):
         h = make_session(tmp_path, server.url, **options)
         assert agent.Agent(h).run() == 0
         assert not metrics(h).exists()
+        assert not (calltrace.trace_dir(h) / "tool-batches.jsonl").exists()
     finally:
         server.close()
 
