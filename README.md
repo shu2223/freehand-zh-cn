@@ -1,8 +1,28 @@
-# Freehand 简体中文补丁
+# Freehand 简体中文补丁与执行增强版
+
+这是一个非官方的 Freehand 补丁仓库。**只想使用中文界面，不需要安装增强版。** 两种方案可以独立选择：
+
+| 我需要 | 平台 | 获取方式 |
+| --- | --- | --- |
+| 简体中文界面，保留原来的执行能力 | Windows x64 | [汉化版 Release](https://github.com/shu2223/freehand-zh-cn/releases/latest) · [安装与还原](freehand-zh-CN-0.1.6/README.md) |
+| 简体中文界面 | macOS Apple 芯片 | [Mac 安装指南](macos/README.md) |
+| 中文工作台 + 持久终端 + 本机工具调用分析 | Windows x64（实验性） | [增强版安装指南](enhanced/README.md) · [完整源码 ZIP](https://github.com/shu2223/freehand-zh-cn/archive/refs/heads/main.zip) |
+
+## 执行增强版 · Freehand Exec
+
+- **持续操作同一进程**：`bash` 可提前返回，模型通过 `interact` 发送输入、读取新增输出、等待或关闭终端。
+- **观察重复开销**：在「设置 → 工具调用分析」查看同类程序重复启动、同一终端多次输入、空轮询、超时和模型输出 Token。
+- **独立配置**：复用已安装的桌面窗口，使用单独的运行时和 `~/.freehand-exec`。可选接管当前用户的 Freehand 图标，可恢复。
+
+增强版按固定的上游源码提交在本机构建。需要 Git for Windows 和 uv；完整解压后运行 `enhanced\Install.cmd`。
+**旧的纯汉化 Release 压缩包不含增强版。** 增强版不会自动合并进程，统计也不代表必然节省 Token。
+请先阅读 [安装要求、隐私与卸载](enhanced/README.md)。
+
+## 纯汉化补丁
 
 适用于 **Freehand 0.1.6（Windows x64 / macOS Apple 芯片，仅限已验证的构建）** 的非官方汉化补丁。它补齐了桌面菜单、欢迎页、常见更新与恢复提示，以及工作台部分遗漏的翻译。桌面菜单会跟随「设置 → 外观 → 语言」切换。会话内容、模型回复、代码和终端输出不会被翻译。包括深色主题下的下拉选项对比度修复，以及 Git 面板、会话删除、终端限制、工作区和文件预览的提示补译。
 
-## 下载、安装与恢复
+## 纯汉化下载、安装与恢复
 
 ### macOS · Apple 芯片（arm64）
 
@@ -18,9 +38,11 @@
 
 如果桌面菜单已变化而工作台仍是原样，请等任务结束并关闭集成终端，再到「设置 → 关于」重启本地服务。更多说明见 [Windows 安装指南](freehand-zh-CN-0.1.6/README.md)。
 
-**兼容性：** 同为 `0.1.6` 的不同构建也可能不兼容。补丁会检查 SHA-256 文件指纹（[Windows](source/originals.json) / [macOS](macos/fingerprints.json)），备份原件，并拒绝覆盖未知构建。不提供 Freehand 本体或安装器；不支持 Intel Mac、Linux 或其他版本。补丁不修改 `.freehand` 下的会话、凭据或项目文件。
+**纯汉化兼容性：** 同为 `0.1.6` 的不同构建也可能不兼容。补丁会检查 SHA-256 文件指纹（[Windows](source/originals.json) / [macOS](macos/fingerprints.json)），备份原件，并拒绝覆盖未知构建。不提供 Freehand 本体或安装器；不支持 Intel Mac、Linux 或其他版本。补丁不修改 `.freehand` 下的会话、凭据或项目文件。
 
 ## 维护与贡献
+
+- `enhanced/`：增强版源码差异、新模块、独立安装及还原入口。见 [增强版构建与测试](enhanced/README.md#构建与测试)。
 
 - `source/desktop-zh.cjs`：桌面词条；`source/web-words.js` 和 `source/web-observer.js`：网页补译和语言切换逻辑；`source/web-theme.css`：样式修复；`source/web-git.js`：Git 面板补译；`source/web-service-words.js`：仅用于提示区域的 Freehand 应用错误词条。
 - `source/build.py`：从已验证的原版安装生成资源和校验清单；`source/package.py`：生成 Release 压缩包及校验值。

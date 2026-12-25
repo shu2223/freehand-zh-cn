@@ -1,0 +1,1016 @@
+diff --git a/src/freehand/acp.py b/src/freehand/acp.py
+index 779d92fc9d993a59693cf01dce3e0bfffbfc3d61..9deb927863d3b6b4740353af661fe019304ca9b0 100644
+--- a/src/freehand/acp.py
++++ b/src/freehand/acp.py
+@@ -219,6 +219,7 @@ class Conversation:
+     def close(self) -> None:
+         self.cancel()
+         self.ctl.closed = True
++        self.ctl.agent.close_exec()
+         self.ctl.suggestions.cancel()
+         if self.ctl.tail:
+             self.ctl.tail.set()
+diff --git a/src/freehand/cli.py b/src/freehand/cli.py
+index b8c7ac63898942af5087711af6ff857735b6e097..41518249c0f65b687d0e4014200bcf9e81e41028 100644
+--- a/src/freehand/cli.py
++++ b/src/freehand/cli.py
+@@ -1195,6 +1195,30 @@ def cmd_gc(args: argparse.Namespace) -> int:
+
+ def cmd_stats(args: argparse.Namespace) -> int:
+     from freehand import stats
++    if args.tools:
++        if not 0 < args.days < float("inf"):
++            print("--days must be a positive number.", file=sys.stderr)
++            return 2
++        rows = stats.tool_stats(args.days, args.by_model)
++        total = sum(row["calls"] for row in rows)
++        if args.tools_json:
++            print(json.dumps({"days": args.days, "calls": total, "rows": rows}, sort_keys=True))
++            return 0
++        print(f"Freehand tool calls in the last {args.days:g} days: {total}")
++        if not rows:
++            print("No tool metrics recorded in this period.")
++            return 0
++        labels = [(row.get("model", "") + " " + row["action"]).strip() for row in rows]
++        width = max(len("action"), *map(len, labels))
++        print(f"{'action':{width}}  calls  p50 ms  p95 ms  empty polls  truncated  pipes  outcomes")
++        for label, row in zip(labels, rows):
++            outcomes = ", ".join(f"{key}={n}" for key, n in sorted(row["outcomes"].items()))
++            print(f"{label:{width}}  {row['calls']:>5}  {row['p50_ms']:>6}  {row['p95_ms']:>6}  "
++                  f"{row['empty_polls']:>11}  {row['truncated']:>9}  {row['pipe_launches']:>5}  {outcomes}")
++        return 0
++    if args.tools_json:
++        print("Use --json with stats --tools.", file=sys.stderr)
++        return 2
+     by = stats.collect(args.days)
+     print(f"Token use in the last {args.days:g} days (Freehand sessions; Codex and Claude Code from their local logs)")
+     for line in stats.report(by, args.by_model):
+@@ -1391,7 +1415,9 @@ def main(argv: list[str] | None = None) -> int:
+     p.add_argument("--json", action="store_true", help="print the address as one JSON line and open nothing "
+                    "(what the desktop app uses)")
+     p.set_defaults(func=cmd_web)
+-    p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
++    p = sub.add_parser("stats", help="token use across local logs, or Freehand tool calls with --tools")
++    p.add_argument("--tools", action="store_true", help="Freehand tool usage, latency and outcomes only")
++    p.add_argument("--json", dest="tools_json", action="store_true", help="with --tools: machine-readable summary")
+     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
+     p.add_argument("--by-model", action="store_true", help="one row per tool and model")
+     p.set_defaults(func=cmd_stats)
+diff --git a/src/freehand/control.py b/src/freehand/control.py
+index 2810d12e625c8a765d38646457fefc0cdf3582ba..19c94f33e2c1b182124b1a7d49640c0587240151 100644
+--- a/src/freehand/control.py
++++ b/src/freehand/control.py
+@@ -236,12 +236,15 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
+             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
+         elif k == "changes":
+             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
+-        elif k in ("bash", "apply_patch", "view_image"):
++        elif k in ("bash", "interact", "apply_patch", "view_image"):
+             r = e.get("result") or {}
+             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
+             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
+                      "at": r.get("ts")}
+-            if k == "bash" and r:
++            if r.get("terminal_status"):
++                _, ok, status = ui.bash_parts(r["terminal_status"])
++                entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok, status=status)
++            elif k == "bash" and r:
+                 took = f"{float(r.get('duration_s') or 0):.1f}s"
+                 ok = r.get("exit_code") == 0 and not r.get("killed")
+                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
+@@ -589,7 +592,7 @@ class Controller:
+             if self.tail:
+                 self.tail.set()
+             output, ok, status = str(data["result"]), True, ""
+-            if data["name"] == "bash":
++            if data["name"] in ("bash", "interact"):
+                 output, ok, status = ui.bash_parts(output)
+             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+         elif kind == "compaction_start":
+diff --git a/src/freehand/export.py b/src/freehand/export.py
+index 00b6ad847245af2063b953769af0b8c43e435795..527765ee01cda3b2979239170208068d63b640af 100644
+--- a/src/freehand/export.py
++++ b/src/freehand/export.py
+@@ -343,12 +343,17 @@ def export_html(d: Path) -> str:
+                        f'{html.escape(e["text"])}</pre></div>')
+         elif k == "assistant":
+             out.append(f'<div class="entry reply">{_md(e["text"])}</div>')
+-        elif k == "bash":
++        elif k in ("bash", "interact"):
+             r = e.get("result") or {}
+             command = str(e["args"].get("command") or e["args"].get("_truncated") or "")    # _truncated: unreadable
+             ok = r.get("exit_code") == 0 and not r.get("killed")
+             side = ("killed (timeout)" if r.get("killed") else f"exit {r.get('exit_code')}") + (
+                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
++            if k == "interact":
++                command = "interact " + json.dumps(e["args"], ensure_ascii=False)
++            if r.get("terminal_status"):
++                side = r["terminal_status"]
++                ok = ok or side.startswith("[session_id=") or ", closed," in side
+             lines = bash_output(e).rstrip("\n").splitlines()
+             if len(lines) > MAX_OUTPUT_LINES:
+                 half = MAX_OUTPUT_LINES // 2
+diff --git a/src/freehand/runtime/agent.py b/src/freehand/runtime/agent.py
+index edab50e409d761ed624e483bd63f1dee0e4b2ac2..965527ab665250db13fd57eb7aa4e8a3339ea7ad 100755
+--- a/src/freehand/runtime/agent.py
++++ b/src/freehand/runtime/agent.py
+@@ -206,6 +206,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
+     "compaction": dict(_compaction.DEFAULTS),
+     "workdir": "/app",
+     "bash_timeout_s": 120,
++    "persistent_exec": False,
++    "persistent_exec_max_sessions": 8,
+     "cache_keepalive_s": 240,
+     "cache_keepalive_max": None,
+     "tool_output_max_chars": 40000,
+@@ -244,6 +246,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
+         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
+         "workdir": "cwd of bash and the base for relative paths",
+         "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
++        "persistent_exec": "allow interactive bash and interact for this agent",
++        "persistent_exec_max_sessions": "simultaneous interactive processes per agent (1–64)",
+         "cache_keepalive_s": "anthropic: while a command runs, refresh the prompt cache this many seconds after the "
+                              "last request began, so that a wait longer than the cache's five-minute lifetime does "
+                              "not make the next call write the whole context again; null or 0 = never",
+@@ -274,9 +278,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
+     },
+ }
+
+-def tool_specs(user: str = "root", *, interactive: bool = True) -> list[dict[str, Any]]:
+-    """The one tool, bash. Its description names the account commands run as (root in most task containers)."""
++def tool_specs(user: str = "root", *, interactive: bool = True, persistent_exec: bool = False) -> list[dict[str, Any]]:
++    """Interactive UI adds the human description; persistent execution is an independent option."""
+     specs = _tool_specs(user)
++    if persistent_exec:
++        specs[0]["description"] = (
++            f"Run bash -lc as {user} in the workdir. Combined stdout+stderr and exit code. "
++            "interactive: bash -c in a terminal; yield output and session_id if still running. "
++            "timeout_s kills the process tree (default: config for ordinary calls, agent lifetime for interactive).")
++        wait = {"type": "integer", "minimum": 0, "maximum": 300000, "default": 500}
++        specs[0]["parameters"]["properties"].update(interactive={"type": "boolean"}, yield_time_ms=wait)
++        specs.append({
++            "type": "function", "name": "interact",
++            "description": "Send optional input (include newline to submit), wait up to yield_time_ms and read new "
++                           "output, or close the session.",
++            "parameters": {"type": "object", "properties": {
++                "session_id": {"type": "string"}, "input": {"type": "string"},
++                "yield_time_ms": dict(wait), "close": {"type": "boolean"}},
++                "required": ["session_id"], "additionalProperties": False},
++        })
+     if not interactive:
+         return specs
+     params = specs[0]["parameters"]
+@@ -684,6 +704,16 @@ def network_error(exc: BaseException) -> bool:
+         urllib.error.URLError, TimeoutError, http.client.HTTPException, ssl.SSLError))
+
+
++class _ToolResult(str):
++    """Keep tools' string interface, but never infer an outcome from untrusted terminal text."""
++    metrics: dict[str, Any]
++
++    def __new__(cls, text: str, status: str, **fields: Any) -> _ToolResult:
++        value = super().__new__(cls, text)
++        value.metrics = {"status": status, **fields}
++        return value
++
++
+ class Cancelled(Exception):
+     """The person stopped the turn (Agent.cancel from another thread)."""
+
+@@ -746,6 +776,7 @@ class Agent:
+         self._pending_summaries: list[str] = []
+         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
+         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
++        self._sessions: Any = None
+         self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+         self._resp: Any = None                         # the open model response, so cancel() can cut it
+         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
+@@ -779,7 +810,12 @@ class Agent:
+
+     @property
+     def tools(self) -> list[dict[str, Any]]:
+-        return tool_specs(self.user, interactive=self._interactive)
++        return tool_specs(self.user, interactive=self._interactive,
++                          persistent_exec=self.cfg.get("persistent_exec") is True)
++
++    def close_exec(self) -> None:
++        if self._sessions is not None:
++            self._sessions.close()
+
+     # ---- files -------------------------------------------------------------------------------------------------- #
+     def log(self, msg: str) -> None:
+@@ -819,6 +855,7 @@ class Agent:
+             proc, resp, abort = self._proc, self._resp, self._abort
+         if proc is not None:
+             _osutil.kill_tree(proc)
++        self.close_exec()
+         if abort is not None:
+             try:
+                 abort()
+@@ -941,6 +978,8 @@ class Agent:
+         # the API whose format transcript.json is in.
+         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
+                        .replace("{image_part}", self.provider.image_part))
++        if self.cfg.get("persistent_exec") is True:
++            self.prompt = re.sub(r"(?m)^Tool: bash\.(?=\r?$)", "Tools: bash, interact.", self.prompt, count=1)
+         if self.cfg.get("progress_updates") is True:
+             self.prompt += _progress.PROMPT
+
+@@ -1583,18 +1622,115 @@ class Agent:
+     def out_path(self, k: int) -> Path:
+         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
+
+-    def tool_bash(self, args: dict[str, Any], k: int) -> str:
++    def _wait_gate(self) -> None:
+         gate = self.tools_gate
+         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
+             self._check_cancel()
++
++    def _tool_metrics(self) -> bool:
++        return self.cfg.get("tool_metrics", self.cfg.get("persistent_exec")) is True
++
++    def _record_tool(self, name: str, args: Any, k: int, batch: int, started: float, result: str,
++                     response: dict[str, Any]) -> None:
++        if not self._tool_metrics():
++            return
++        fields = result.metrics if isinstance(result, _ToolResult) else {"status": "invalid"}
++        # Usage belongs to the whole response. The report counts it once, even across multiple tools.
++        output = (response.get("usage") or {}).get("output_tokens")
++        latency = response.get("_latency_s")
++        self.trace.tool(name, args, request=self._req, turn=self.meta["turn"], index=k, batch_size=batch,
++                        model_output_tokens=output if type(output) is int else None,
++                        model_ms=round(latency * 1000) if type(latency) in (int, float) else None,
++                        model=base_model(self.cfg.get("model")), provider=self.provider.name,
++                        persistent_exec=self.cfg.get("persistent_exec") is True,
++                        duration_ms=round((time.monotonic() - started) * 1000), **fields)
++
++    def tool_interact(self, args: dict[str, Any], k: int) -> str:
++        if self.cfg.get("persistent_exec") is not True:
++            return _ToolResult("unknown tool interact", "unknown_tool")
++        sid, text, close = args.get("session_id"), args.get("input", ""), args.get("close", False)
++        if not isinstance(sid, str) or not isinstance(text, str) or type(close) is not bool or (close and text):
++            return "interact: expected session_id and optional input or close"
++        self._wait_gate()
++        return self._exchange(args, k)
++
++    def _exchange(self, args: dict[str, Any], k: int, launch: tuple | None = None) -> str:
++        name = "bash" if launch else "interact"
++        wait = args.get("yield_time_ms", 500)
++        if type(wait) is not int or not 0 <= wait <= 300000:
++            return f"{name}: yield_time_ms must be 0–300000"
++        limit = self.cfg.get("persistent_exec_max_sessions", 8)
++        if type(limit) is not int or not 1 <= limit <= 64:
++            return f"{name}: persistent_exec_max_sessions must be 1–64"
++        if __package__:
++            from .exec_sessions import SessionError, Sessions
++        else:
++            from exec_sessions import SessionError, Sessions
++        if self._sessions is None:
++            import weakref
++            with self._cancel_lock:
++                if self._sessions is None:
++                    self._sessions = Sessions()
++                    weakref.finalize(self, self._sessions.close)
++        start = time.monotonic()
++        try:
++            with self._sessions.acquire(args.get("session_id"), limit, launch, self._check_cancel) as p:
++                return self._terminal_result(p, name, args, k, wait, start)
++        except (ValueError, OSError) as exc:
++            return _ToolResult(f"{name}: {exc}", exc.status if isinstance(exc, SessionError) else "error")
++
++    def _terminal_result(self, p: Any, name: str, args: dict[str, Any], k: int, wait: int, start: float) -> str:
++        launch = name == "bash"
++        self._check_cancel()
++        sent = False
++        if launch:
++            self.meta["bash_calls"] += 1
++        elif args.get("close"):
++            p.stop("closed")
++            wait = 3000
++        elif args.get("input"):
++            if self.pre_bash_hook:
++                blocked = self.pre_bash_hook(args["input"])
++                if blocked:
++                    return _ToolResult(f"interact: blocked by hook: {blocked}", "blocked")
++            self._check_cancel()
++            sent = p.write(args["input"])
++        text, rc = p.take(wait)
++        self._check_cancel()
++        dur = round(time.monotonic() - start, 1)
++        status = p.status(rc)
++        if rc is None:
++            mode = "" if p.tty else ", pipes (no PTY)"
++            tail = f"[session_id={p.id}{mode}, {dur:.1f}s]"
++        else:
++            self._sessions.forget(p)
++            reason = f", {p.reason}" if p.reason else ""
++            tail = f"[exit {rc}{reason}, {dur:.1f}s]"
++        outfile = self.out_path(k)
++        command = args["command"] if launch else f"interact {p.id}"
++        outfile.write_bytes(f"$ {command}\n{text}".encode())
++        self.journal("tool_result", tool=name, exit_code=rc, duration_s=dur, killed=bool(p.reason),
++                     chars=len(text), output=str(outfile), terminal_status=tail)
++        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
++        return _ToolResult((shown.rstrip("\n") + "\n" if shown.strip() else "") + tail, status,
++                           exit_code=rc, output_chars=len(text), truncated=shown != text, dropped_bytes=p.last_dropped,
++                           terminal=p.origin, tty=p.tty, yield_time_ms=wait, timeout_s=p.timeout, sent=sent)
++
++    def tool_bash(self, args: dict[str, Any], k: int) -> str:
++        self._wait_gate()
+         cmd = str(args.get("command") or "")
+-        raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
+-            self.cfg.get("bash_timeout_s") or 120)
++        persistent = args.get("interactive", False)
++        if type(persistent) is not bool or (persistent and self.cfg.get("persistent_exec") is not True):
++            return "bash: interactive must be boolean and persistent_exec enabled"
++        raw_timeout = args.get("timeout_s")
++        if raw_timeout is None and not persistent:
++            raw_timeout = self.cfg.get("bash_timeout_s") or 120
+         try:
+-            timeout = int(float(raw_timeout))
+-        except (TypeError, ValueError):
+-            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
+-        if timeout < 1 or timeout > 86400:
++            timeout = None if raw_timeout is None else int(float(raw_timeout))
++        except (TypeError, ValueError, OverflowError):
++            return (f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
++                    "the command was not run")
++        if timeout is not None and not 1 <= timeout <= 86400:
+             return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+         cwd = self.cfg.get("workdir") or "/app"
+         Path(cwd).mkdir(parents=True, exist_ok=True)
+@@ -1604,13 +1740,18 @@ class Agent:
+         if self.pre_bash_hook:
+             blocked = self.pre_bash_hook(cmd)
+             if blocked:
+-                return f"bash: blocked by hook: {blocked}"
++                return _ToolResult(f"bash: blocked by hook: {blocked}", "blocked")
+         t1 = now()
+         shell = _osutil.find_bash()
+         if shell is None:
+             if _osutil.WINDOWS:
+-                return f"bash: {_osutil.NO_BASH}; the command was not run"
++                return _ToolResult(f"bash: {_osutil.NO_BASH}; the command was not run", "error")
+             shell = "bash"
++        if persistent:
++            env = _osutil.bash_env(env)
++            origin = f"{self.meta['turn']}:{k}"
++            on_exit = self.trace.terminal_exit if self._tool_metrics() else None
++            return self._exchange(args, k, (shell, cwd, env, timeout, cmd, self.post_bash_hook, origin, on_exit))
+         with open(outfile, "wb") as f:
+             f.write(f"$ {cmd}\n".encode())
+             f.flush()
+@@ -1659,7 +1800,10 @@ class Agent:
+         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
+         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
+         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+-        return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
++        status = "timeout" if killed else "ok" if rc == 0 else "nonzero"
++        return _ToolResult((shown.rstrip("\n") + "\n" if shown.strip() else "") + tail, status,
++                           exit_code=rc, output_chars=len(text), truncated=shown != text or size > 4_000_000,
++                           timeout_s=timeout)
+
+     def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
+         deadline = time.monotonic() + timeout
+@@ -1802,7 +1946,10 @@ class Agent:
+                          f"api={self.cfg['api_base']}")
+             else:
+                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
+-            status, summary = self.run_turn(interactive=False)
++            try:
++                status, summary = self.run_turn(interactive=False)
++            finally:
++                self.close_exec()
+             self.finish(status, summary)
+             return 1 if status in ("error", "stopped_usage_limit") else 0
+
+@@ -1840,6 +1987,7 @@ class Agent:
+             except (Cancelled, KeyboardInterrupt):
+                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
+                 # from here after that would put this process's older transcript over that turn's.
++                self.close_exec()
+                 (on_cancel or self.interrupted)()
+                 raise
+             self.meta["status"] = "idle" if status in ("replied", "done") else status
+@@ -2036,17 +2184,24 @@ class Agent:
+                 # output: where a bash command's output is being written, for a display to show it as it comes
+                 self.observe("tool_start", name=name, args=args,
+                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
+-                if result is None:
+-                    try:
++                started = time.monotonic()
++                try:
++                    if result is None:
+                         if name == "bash":
+                             result = self.tool_bash(args, k)
++                        elif name == "interact":
++                            result = self.tool_interact(args, k)
+                         else:
+-                            result = f"unknown tool {name}"
+-                    except Cancelled:
+-                        raise
+-                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
+-                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+-                        self.journal("tool_error", tool=name, error=result[:3000])
++                            result = _ToolResult(f"unknown tool {name}", "unknown_tool")
++                except (Cancelled, KeyboardInterrupt):
++                    self._record_tool(name, args, k, len(calls), started, _ToolResult("", "cancelled"), resp)
++                    raise
++                except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
++                    message = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
++                    result = _ToolResult(message, "error")
++                    self.journal("tool_error", tool=name, error=message[:3000])
++                self._record_tool(name, args, k, len(calls), started, result, resp)
++                result = str(result)
+                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
+                 self.observe("tool_end", name=name, args=args, result=result)
+             # The next disposable session imports the new tool output too. Keep this estimate out of billing.
+diff --git a/src/freehand/runtime/calltrace.py b/src/freehand/runtime/calltrace.py
+index 550e9753050ac4306cad4c2d4fa0f66c78029bdf..fbb3da2edec53e8ec478ec4308d8c98ecc18d577 100644
+--- a/src/freehand/runtime/calltrace.py
++++ b/src/freehand/runtime/calltrace.py
+@@ -1,7 +1,7 @@
+ """A lossless record of what the model was sent and what came back, cheap enough to keep for every call.
+
+ The trace lives outside every directory the model reads or edits (trace_dir()): it holds the context the model
+-removed, so the model must not be able to look it up there. Two files:
++removed, so the model must not be able to look it up there. Two core files:
+
+     blobs.jsonl      every distinct JSON value once, keyed by the sha256 of its JSON: {"h": ..., "v": ...}
+     requests.jsonl   per attempt to call the model, a request line and then its outcome:
+@@ -22,12 +22,16 @@ back under `key`; the list is the first `keep` items of the previous request's l
+ the usual append-only growth therefore cost a few hashes per call, and the transcript's items are stored once however
+ often they are sent. `sha` is the sha256 of json.dumps(request), the bytes sent over HTTP, so rebuild() can be checked.
+
++With tool metrics enabled, tools.jsonl holds one content-free outcome per dispatched tool call. It is independent
++of the request log, so a usage report never has to open prompts, commands or results.
++
+ Nothing here is shown to the model; the record only grows (resumed sessions continue it).
+ """
+ from __future__ import annotations
+
+ import hashlib
+ import json
++import re
+ import time
+ from pathlib import Path
+ from typing import Any, Iterator
+@@ -44,6 +48,41 @@ def trace_dir(root: Path) -> Path:
+     return root.parent / f".{root.name}.trace"
+
+
++# Unknown executable names can contain project names, paths or private data. Never emit them verbatim.
++PROGRAMS = ("python", "node", "sqlite3", "psql", "mysql", "redis-cli", "bash", "sh", "zsh", "pwsh", "powershell",
++            "ruby", "php", "R", "git", "pytest", "rg", "npm", "pnpm", "cargo", "go", "java", "dotnet")
++
++
++def program_family(command: Any) -> str:
++    """A conservative label for the leading program, not a shell parser or evidence of reusable state."""
++    if not isinstance(command, str):
++        return "other"
++    head = command.lstrip()[:512]
++    head = re.sub(r"^(?:exec |command |uv run (?:--no-sync |--offline |--frozen )*)", "", head)
++    first = re.split(r"[\s;|&<>]", head, 1)[0].strip("\"'").replace("\\", "/").rsplit("/", 1)[-1]
++    first = re.sub(r"\.exe$", "", first)
++    if re.fullmatch(r"(?:python(?:[23](?:\.\d+)?)?|py)", first):
++        return "python"
++    return first if first in PROGRAMS else "other"
++
++
++def tool_action(name: str, args: dict[str, Any]) -> str:
++    if name == "bash":
++        return "launch" if args.get("interactive") is True else "bash"
++    if name != "interact":
++        return "unknown"
++    if args.get("close") is True:
++        return "close"
++    text = args.get("input")
++    if text == "\x03":
++        return "interrupt"
++    return "input" if text else "poll"
++
++
++def metric_model(name: Any) -> str:
++    return name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) else "unknown"
++
++
+ def _json(v: Any) -> str:
+     return json.dumps(v, ensure_ascii=False, separators=(",", ":"))   # key order kept: a rebuilt request is exact
+
+@@ -124,6 +163,37 @@ class Trace:
+                      "removed": [h for h in before if h not in in_after], "added": [h for h in after if h not in in_before],
+                      "after": after})
+
++    def tool(self, name: str, args: Any, *, model: str, **fields: Any) -> None:
++        """Only fixed labels and measurements: even a tool name or session_id can be arbitrary model text."""
++        args = args if isinstance(args, dict) else {}
++        if name == "bash":
++            command = args.get("command")
++            fields["program"] = program_family(command)
++            fields["command_chars"] = len(command) if isinstance(command, str) else 0
++            fields["has_description"] = bool(args.get("description"))
++        elif name == "interact":
++            text = args.get("input", "")
++            fields["input_chars"] = len(text) if isinstance(text, str) else 0
++        else:
++            name = "unknown"
++        self._metric("tools.jsonl", model=metric_model(model), tool=name, action=tool_action(name, args), **fields)
++
++    def terminal_exit(self, terminal: str, status: str, exit_code: int, lifetime_ms: int) -> None:
++        # A program can finish between calls, even if the model never polls it again.
++        self._metric("terminal-exits.jsonl", terminal=terminal, status=status, exit_code=exit_code,
++                     lifetime_ms=lifetime_ms)
++
++    def _metric(self, file: str, **fields: Any) -> None:
++        record = {"ts": round(time.time(), 3), **fields}
++        path = self.dir / file
++        try:
++            if path.is_symlink():
++                return
++            with open(path, "a", encoding="utf-8") as f:
++                f.write(_json(record) + "\n")
++        except OSError:
++            pass  # optional diagnostics must not lose the tool result or mask a cancellation
++
+     def _write(self, rec: dict[str, Any]) -> None:
+         with open(self.requests, "a", encoding="utf-8") as f:
+             f.write(_json(rec) + "\n")
+diff --git a/src/freehand/runtime/osutil.py b/src/freehand/runtime/osutil.py
+index cd4a34d64ec062d18aee489722779f48ddd6c00d..a4b3383a1f9fffb5a2fc51252d4c1ec2b89b4169 100644
+--- a/src/freehand/runtime/osutil.py
++++ b/src/freehand/runtime/osutil.py
+@@ -179,6 +179,35 @@ def popen(argv: Any, **kwargs: Any) -> "subprocess.Popen[Any]":
+     return proc
+
+
++def own_job(proc: Any, handle: int) -> None:
++    """Put a suspended ConPTY child in a private job before it can spawn. Unlike detached bash commands,
++    an interactive tree must also die if its owner crashes. An existing pipe job can be upgraded in place."""
++    import ctypes
++    from ctypes import wintypes
++    size = ctypes.c_size_t
++
++    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
++        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", wintypes.DWORD), ("working_set", size * 2),
++                    ("processes", wintypes.DWORD), ("affinity", size), ("priority", wintypes.DWORD * 2),
++                    ("io", ctypes.c_uint64 * 6), ("memory", size * 4)]
++
++    k32 = _kernel32()
++    k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
++    limits = Limits()
++    limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
++    job = getattr(proc, "_freehand_job", None)
++    if not job:
++        job = k32.CreateJobObjectW(None, None)
++        if not job or not k32.AssignProcessToJobObject(job, handle):
++            if job:
++                k32.CloseHandle(job)
++            raise OSError("could not contain interactive process")
++        proc._freehand_job = job
++        proc._release_job = weakref.finalize(proc, k32.CloseHandle, job)
++    if not k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
++        raise OSError("could not configure interactive job")
++
++
+ def wait(proc: Any, timeout: float | None = None) -> int:
+     """proc.wait(timeout). Windows cannot interrupt a wait in the kernel, so Ctrl-C would only arrive once the command
+     had ended; there the wait is taken in short pieces."""
+diff --git a/src/freehand/server.py b/src/freehand/server.py
+index c93c942983a1872a151ff433ad67ca7126c682b0..7e5e462285c0ea36096933bba1f4be74a6ba18e4 100644
+--- a/src/freehand/server.py
++++ b/src/freehand/server.py
+@@ -700,6 +700,7 @@ class Hub:
+         owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
+         if any(t.process.poll() is None for t in owned):
+             raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
++        c.agent.close_exec()
+         try:
+             session.trash(c.dir)  # another process may still be finishing a checkpoint
+         except RuntimeError as exc:
+@@ -961,6 +962,12 @@ class Handler(BaseHTTPRequestHandler):
+             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
+                 code, message = connections.discovery_error(exc)
+                 raise ApiError(502, message, code="discovery_" + code) from None
++        elif parts == ["api", "tool-stats"]:
++            from freehand import toolstats
++            days = query.get("days", "7")
++            if days not in ("1", "7", "30", "90") or query.get("history", "0") not in ("0", "1"):
++                raise ApiError(400, "Invalid tool report options.")
++            self.json(toolstats.analyze(int(days), query.get("history") == "1", query.get("session", "")))
+         elif parts == ["api", "sidebar"]:
+             self.json(hub.sidebar(query))
+         elif parts == ["api", "archived"]:            # a project's archived sessions, which the list leaves out
+@@ -1348,6 +1355,7 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
+     def close_workbench() -> None:
+         for controller in list(hub.controllers.values()):
+             controller.closed = True
++            controller.agent.close_exec()
+             controller.suggestions.cancel()
+         hub.workbench.close()
+         hub.html_previews.close()
+diff --git a/src/freehand/session.py b/src/freehand/session.py
+index d5286c3509b02bbfbddbc3ba63adeebed1f01a0f..489a937b27a38f40a9769f85b787929b046b64d8 100644
+--- a/src/freehand/session.py
++++ b/src/freehand/session.py
+@@ -39,6 +39,7 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
+ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
+                     "shown to them; their next message continues the session.\n")
+ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
++                 "persistent_exec", "persistent_exec_max_sessions", "tool_metrics",
+                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
+                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
+                  "next_question", "send_reasoning", "image_max_bytes",
+@@ -917,7 +918,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
+                 out += [f"**Finished:** {args.get('summary', '')}", ""]
+             else:
+                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
+-        elif kind == "tool_result" and ev.get("tool") == "bash":
++        elif kind == "tool_result" and ev.get("tool") in ("bash", "interact"):
+             if not open_console:
+                 out += [f"{fence}console"]
+             text = ""
+@@ -929,7 +930,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
+             if len(body) > max_output_lines:
+                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
+             status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
+-            out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
++            out += [*body, ev.get("terminal_status", f"[{status}, {ev.get('duration_s')}s]"), fence, ""]
+             open_console = False
+         elif kind == "transcript_edit" and ev.get("viewed"):
+             from freehand.ui import viewed_note
+diff --git a/src/freehand/stats.py b/src/freehand/stats.py
+index c05f186a773851fefbaaa30c27032521cb7a55c1..78e6a0ac9fcd15e5e9ce3579a1587ffcc2818e49 100644
+--- a/src/freehand/stats.py
++++ b/src/freehand/stats.py
+@@ -1,4 +1,4 @@
+-"""Token use over a period: Freehand sessions, and for comparison Codex and Claude Code from their local logs.
++"""Freehand tool metrics, and token use compared with Codex and Claude Code from their local logs.
+
+ Codex: ~/.codex/sessions/**/rollout-*.jsonl, the last `token_count` event of each rollout (cumulative usage; input
+ includes cached). Claude Code: ~/.claude/projects/*/*.jsonl, assistant entries' `message.usage`, deduplicated by
+@@ -8,13 +8,16 @@ prices from the runtime's price table; models without a price are counted but no
+ from __future__ import annotations
+
+ import json
++import math
++import re
+ import time
++from collections import Counter, defaultdict
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ from typing import Any, Iterable
+
+ from freehand import session
+-from freehand.runtime import osutil
++from freehand.runtime import calltrace, osutil
+ from freehand.runtime.agent import PRICING, base_model, cached_pricing
+
+
+@@ -61,7 +64,7 @@ def _lines(path: Path) -> Iterable[dict[str, Any]]:
+             for line in f:
+                 try:
+                     yield json.loads(line)
+-                except ValueError:
++                except (ValueError, RecursionError):
+                     continue
+     except OSError:
+         return
+@@ -149,3 +152,62 @@ def report(by: dict[str, Totals], by_model: bool) -> list[str]:
+         rows.append(f"{name:{width}}  {len(g.sessions):>8}  {g.calls:>6}  {g.input / 1e6:>7.2f}M  {cached:>6}  "
+                     f"{g.output / 1e6:>7.3f}M  {cost}")
+     return rows
++
++
++@dataclass
++class ToolTotals:
++    durations: list[int] = field(default_factory=list)
++    outcomes: Counter[str] = field(default_factory=Counter)
++    empty_polls: int = 0
++    truncated: int = 0
++    pipe_launches: int = 0
++
++    def add(self, event: dict[str, Any]) -> None:
++        self.durations.append(event["duration_ms"])
++        self.outcomes[event["status"]] += 1
++        if empty_poll(event):
++            self.empty_polls += 1
++        if event.get("truncated") or event.get("dropped_bytes"):
++            self.truncated += 1
++        if event["action"] == "launch" and event.get("tty") is False:
++            self.pipe_launches += 1
++
++    def summary(self) -> dict[str, Any]:
++        times = sorted(self.durations)
++        n = len(times)
++        return {"calls": n, "p50_ms": times[math.ceil(n * 0.5) - 1], "p95_ms": times[math.ceil(n * 0.95) - 1],
++                "empty_polls": self.empty_polls, "truncated": self.truncated,
++                "pipe_launches": self.pipe_launches, "outcomes": dict(self.outcomes)}
++
++
++def empty_poll(event: dict[str, Any]) -> bool:
++    return event["action"] == "poll" and event["status"] == "running" and event.get("output_chars") == 0
++
++
++def tool_events(d: Path, since: float) -> Iterable[dict[str, Any]]:
++    path = calltrace.trace_dir(d) / "tools.jsonl"
++    if not d.is_dir() or not path.is_file() or path.is_symlink():
++        return
++    for ev in _lines(path):
++        if not isinstance(ev, dict) or type(ev.get("ts")) not in (float, int) or not since <= ev["ts"] < 1e11:
++            continue
++        action, status, ms = ev.get("action"), ev.get("status"), ev.get("duration_ms")
++        if action not in ("bash", "launch", "input", "poll", "close", "interrupt", "unknown"):
++            continue
++        if type(ms) is not int or not 0 <= ms < 2**53:
++            continue
++        if not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,32}", status):
++            continue
++        yield ev
++
++
++def tool_stats(days: float, by_model: bool) -> list[dict[str, Any]]:
++    """Read only Freehand's per-call metrics, never the raw journal, prompts or other applications' logs."""
++    since = time.time() - days * 86400
++    groups: dict[tuple[str, str], ToolTotals] = defaultdict(ToolTotals)
++    for d in session.sessions_dir().glob("*"):
++        for ev in tool_events(d, since):
++            model = calltrace.metric_model(ev.get("model")) if by_model else ""
++            groups[model, ev["action"]].add(ev)
++    return [{**({"model": model} if by_model else {}), "action": action, **group.summary()}
++            for (model, action), group in sorted(groups.items())]
+diff --git a/src/freehand/terminal_child.py b/src/freehand/terminal_child.py
+index bb76909ad44eb3108120eb5be91062a6caff1f9d..9d07196fd748785416fa6fe0b436df4f623b7f84 100644
+--- a/src/freehand/terminal_child.py
++++ b/src/freehand/terminal_child.py
+@@ -9,8 +9,8 @@ def main() -> None:
+     import fcntl
+     import termios
+     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+-    shell = sys.argv[-1]
+-    os.execv(shell, [shell, "-i"])
++    args = sys.argv[2:] if getattr(sys, "frozen", False) else sys.argv[1:]
++    os.execv(args[0], args if len(args) > 1 else [args[0], "-i"])
+
+
+ if __name__ == "__main__":
+diff --git a/src/freehand/ui.py b/src/freehand/ui.py
+index a43d02d6bb380a882da90a90de10884403281f5b..d04c380ce60eb0bc66cf345558f3ea747e7c090b 100644
+--- a/src/freehand/ui.py
++++ b/src/freehand/ui.py
+@@ -461,6 +461,8 @@ def bash_parts(result: str) -> tuple[str, bool, str]:
+     body, _, tail = result.rpartition("\n")
+     if not tail.startswith("["):
+         body, tail = result, ""
++    if tail.startswith("[session_id=") or ", closed," in tail:
++        return body, True, tail.strip("[]")
+     ok = tail.startswith("[exit 0")
+     parts = tail.strip("[]").split(", ") if tail else ["not run"]
+     return body, ok, " · ".join(parts[1:] if ok else parts)
+@@ -1025,6 +1027,8 @@ class Renderer:
+
+     def tool_start(self, name: str, args: dict[str, Any]) -> None:
+         self.close_line()
++        if name == "interact":
++            name, args = "bash", {"command": f"interact {args.get('session_id', '')} {args.get('input', '')}"}
+         self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
+         if self.live and name == "bash":
+             g = self.group
+@@ -1047,6 +1051,8 @@ class Renderer:
+
+     def tool_end(self, name: str, args: dict[str, Any], result: str) -> None:
+         self.spinner.stop()
++        if name == "interact" and self.tool:
++            name, args = self.tool
+         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
+         self.tool_file, self.heard = None, True
+         if name == "bash" and self.live and self.group:
+@@ -1239,13 +1245,14 @@ class Renderer:
+         elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
+             self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
+             self.tool_end("bash", entry["args"], STOPPED)
+-        elif k == "bash" and entry.get("result") and "_truncated" not in entry["args"]:
++        elif k in ("bash", "interact") and entry.get("result") and "_truncated" not in entry["args"]:
+             # as it looked live: the call, its status, and the head and tail of the output
+             r = entry["result"]
+             tail = (f"[killed after {r.get('duration_s')}s timeout]" if r.get("killed")
+                     else f"[exit {r.get('exit_code')}, {float(r.get('duration_s') or 0):.1f}s]")
+-            self.tool_start("bash", entry["args"])
+-            self.tool_end("bash", entry["args"], export.bash_output(entry).rstrip("\n") + "\n" + tail)
++            self.tool_start(k, entry["args"])
++            result = export.bash_output(entry).rstrip("\n") + "\n" + r.get("terminal_status", tail)
++            self.tool_end(k, entry["args"], result)
+         elif k in ("bash", "apply_patch", "view_image"):
+             r = entry.get("result") or {}
+             ok = (r.get("exit_code") == 0 and not r.get("killed")) if k == "bash" else r.get("ok", True) is not False
+@@ -1334,6 +1341,8 @@ class Interactive:
+             self.prefill = first
+
+     def open(self, session_dir: Path) -> None:
++        if hasattr(self, "agent"):
++            self.agent.close_exec()
+         self.dir = session_dir
+         self.agent = Agent(session_dir)
+         self.agent.log_to_stderr = False
+@@ -1701,6 +1710,7 @@ class Interactive:
+                 finally:
+                     self.terminal_theme.close()
+         finally:
++            self.agent.close_exec()
+             self.status_cmd.close()
+             if self.log is not None:
+                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
+@@ -3410,6 +3420,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
+         if not tidied:
+             stopped()
+         return 130, ""
++    finally:
++        agent.close_exec()
+     renderer.settle()
+     renderer.close_line()
+     meta = agent.meta
+diff --git a/src/freehand/web/app.js b/src/freehand/web/app.js
+index 0cb0c20e1aea48a5928a6aaa2318e57fdbe685fd..50f06da1c24f17240fb4e6734873765ddba75d0a 100644
+--- a/src/freehand/web/app.js
++++ b/src/freehand/web/app.js
+@@ -5853,7 +5853,8 @@ const showContext = guard(async () => {
+ // ---- settings -----------------------------------------------------------------------------------------------------
+ const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
+               ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["skills", "Skills"],
+-              ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
++              ["usage", "Usage"], ["toolstats", "Tool analysis"], ["workspaces", "Workspaces"],
++              ["trash", "Trash"], ["about", "About"]];
+ const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
+ // what each page is for, under its title: one line, in the person's terms
+ const SETTINGS_HEADS = {
+@@ -5864,6 +5865,7 @@ const SETTINGS_HEADS = {
+   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
+   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
+   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
++  toolstats: ["Tool analysis", "Process reuse and model output across local conversations."],
+   usage: ["Usage", "What your conversations cost, estimated from the tokens they used."],
+   workspaces: ["Workspaces", "Folders Freehand made so a conversation could work apart from your checkout."],
+   trash: ["Trash", "Deleted conversations, with their history, until you delete them for good."],
+@@ -6007,6 +6009,7 @@ async function openSettings(tab = null, adding = null) {
+     };
+     let modelConnection = null;
+     const panes = {
++      toolstats() { renderToolStats(pane); },
+       account() {
+         const modelSettings = el("div", "settings-more model-settings");
+         pane.append(modelSettings);
+diff --git a/src/freehand/web/i18n.js b/src/freehand/web/i18n.js
+index 40d705ebf957c930d409c06ae39da52ad0b73951..eb634b842347ee2afdaba03be3988123fca859d3 100644
+--- a/src/freehand/web/i18n.js
++++ b/src/freehand/web/i18n.js
+@@ -208,7 +208,8 @@
+     "Find in this conversation": "在此会话中查找",
+     "Appearance & keys": "外观与快捷键",
+     "Connections": "连接与参数",
+-    "Usage": "用量",
++    "Usage": "用量", "Tool analysis": "工具调用分析",
++    "Process reuse and model output across local conversations.": "查看本机会话的进程复用情况和模型输出用量。",
+     "Workspaces": "工作空间",
+     "Trash": "废纸篓",
+     "Service health": "服务健康",
+diff --git a/src/freehand/web/index.html b/src/freehand/web/index.html
+index 233dcae1468ebc6cf7625c0a8c39aba6287ae583..308dea15293c7eb341fb49359338a358e1c751b7 100644
+--- a/src/freehand/web/index.html
++++ b/src/freehand/web/index.html
+@@ -10,6 +10,7 @@
+ <link rel="stylesheet" href="/app.css">
+ <link rel="stylesheet" href="/workbench.css">
+ <link rel="stylesheet" href="/panels.css">
++<link rel="stylesheet" href="/toolstats.css">
+ <link rel="stylesheet" href="/file-icons.css">
+ </head>
+ <body>
+@@ -151,6 +152,7 @@
+ <script src="/timeline.js"></script>
+ <script src="/state.js"></script>
+ <script src="/app.js"></script>
++<script src="/toolstats.js"></script>
+ <script src="/suggestions.js"></script>
+ <script src="/i18n.js"></script>
+ <script src="/workbench.js"></script>
+diff --git a/src/freehand/winpty.py b/src/freehand/winpty.py
+index 3ca5463b148a06b7fe3aa331face475c2b7c8804..b62c14f02e3a22684bc3462cdecad42f06ab86c0 100644
+--- a/src/freehand/winpty.py
++++ b/src/freehand/winpty.py
+@@ -67,6 +67,7 @@ def _kernel32() -> Any:
+         ("WriteFile", wintypes.BOOL, [handle, void, dword, ctypes.POINTER(dword), void]),
+         ("WaitForSingleObject", dword, [handle, dword]),
+         ("GetExitCodeProcess", wintypes.BOOL, [handle, ctypes.POINTER(dword)]),
++        ("ResumeThread", dword, [handle]),
+         ("TerminateProcess", wintypes.BOOL, [handle, wintypes.UINT]),
+         ("CloseHandle", wintypes.BOOL, [handle]),
+     ):
+@@ -91,12 +92,14 @@ class ConPty:
+     """A program running in a pseudo console. read() gives what it prints (bytes, UTF-8, with terminal escapes) and
+     b"" once it has ended and everything was read; write() types into it. poll(), wait() and pid are as on Popen."""
+
+-    def __init__(self, argv: list[str], cwd: str, env: dict[str, str], rows: int = 30, cols: int = 100) -> None:
++    def __init__(self, argv: list[str], cwd: str, env: dict[str, str], rows: int = 30, cols: int = 100,
++                 *, managed: bool = False) -> None:
+         k32 = _kernel32()
+         self._lock = threading.Lock()
+         self._console: Any = None
+         self._exit: int | None = None
+         self._disposed = False
++        self._exited = threading.Event()
+         in_read, in_write = wintypes.HANDLE(), wintypes.HANDLE()
+         out_read, out_write = wintypes.HANDLE(), wintypes.HANDLE()
+         if not k32.CreatePipe(ctypes.byref(in_read), ctypes.byref(in_write), None, 65536):
+@@ -122,7 +125,7 @@ class ConPty:
+             raise OSError(f"could not create a pseudo console (HRESULT {result & 0xFFFFFFFF:#010x})")
+         self._console = console
+         try:
+-            self._process, self.pid = self._start(k32, argv, cwd, env)
++            self._process, self.pid = self._start(k32, argv, cwd, env, managed)
+         except BaseException:
+             k32.ClosePseudoConsole(console)
+             k32.CloseHandle(in_write), k32.CloseHandle(out_read)
+@@ -131,7 +134,8 @@ class ConPty:
+         # closed while read() still drains it, as older builds of Windows 10 wait in ClosePseudoConsole for that.
+         threading.Thread(target=self._watch, daemon=True, name="freehand-conpty").start()
+
+-    def _start(self, k32: Any, argv: list[str], cwd: str, env: dict[str, str]) -> tuple[Any, int]:
++    def _start(self, k32: Any, argv: list[str], cwd: str, env: dict[str, str],
++               managed: bool) -> tuple[Any, int]:
+         needed = ctypes.c_size_t()
+         k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(needed))
+         attributes = ctypes.create_string_buffer(needed.value)
+@@ -152,18 +156,32 @@ class ConPty:
+             environment = ctypes.create_string_buffer((block + "\0").encode("utf-16-le"))
+             command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+             info = _ProcessInformation()
+-            if not k32.CreateProcessW(None, command, None, None, False,
+-                                      _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT,
++            flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT
++            if managed:
++                flags |= 4  # CREATE_SUSPENDED
++            if not k32.CreateProcessW(None, command, None, None, False, flags,
+                                       environment, cwd, ctypes.byref(startup), ctypes.byref(info)):
+                 raise _failed(f"could not start {argv[0]}")
+-            k32.CloseHandle(info.hThread)
+-            return info.hProcess, int(info.dwProcessId)
++            try:
++                if managed:
++                    from freehand.runtime import osutil
++                    osutil.own_job(self, info.hProcess)
++                    if k32.ResumeThread(info.hThread) == _INFINITE:
++                        raise _failed("could not start interactive process")
++                return info.hProcess, int(info.dwProcessId)
++            except BaseException:
++                k32.TerminateProcess(info.hProcess, 1)
++                k32.CloseHandle(info.hProcess)
++                raise
++            finally:
++                k32.CloseHandle(info.hThread)
+         finally:
+             k32.DeleteProcThreadAttributeList(attributes)
+
+     def _watch(self) -> None:
+         _kernel32().WaitForSingleObject(self._process, _INFINITE)
+         self.poll()
++        self._exited.set()
+         self._close_console()
+
+     def _close_console(self) -> None:
+@@ -211,7 +229,7 @@ class ConPty:
+                 return code
+             if end is not None and time.monotonic() >= end:
+                 raise subprocess.TimeoutExpired("terminal", timeout or 0)
+-            time.sleep(0.02)
++            self._exited.wait(None if end is None else max(0, end - time.monotonic()))
+
+     def close(self) -> None:
+         """Close the console, which ends the programs attached to it; what is still there after two seconds is
+@@ -237,3 +255,5 @@ class ConPty:
+                 self._exit = 1
+             k32 = _kernel32()
+             k32.CloseHandle(self._in), k32.CloseHandle(self._out), k32.CloseHandle(self._process)
++            if hasattr(self, "_release_job"):
++                self._release_job()
+diff --git a/src/freehand/workbench.py b/src/freehand/workbench.py
+index ed18b8d0aac5b368ec70a72d3bb7f96fb26159d1..72b65abdc5342cd58b88c59bfa7569efd31b47e9 100644
+--- a/src/freehand/workbench.py
++++ b/src/freehand/workbench.py
+@@ -323,6 +323,7 @@ def save_scripts(project: str, items: Any) -> list[dict]:
+
+
+ ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort", "gateway",
++            "persistent_exec", "persistent_exec_max_sessions",
+             "request_extra", "bash_timeout_s", "retry_budget_s", "shell_environment_policy", "request_max_retries",
+             "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction",
+             "context_window", "max_output_tokens", "image_max_bytes", "model_options", "service_tier"}
+@@ -383,7 +384,9 @@ def validate_advanced(values: dict) -> None:
+             require(type(value) is int and 0 <= value <= 100, f"{key} must be 0–100 retries.")
+         elif key == "stream_idle_timeout_ms":
+             require(type(value) is int and 1 <= value <= 86400000, f"{key} must be 1–86400000 milliseconds.")
+-        elif key == "unbounded_connection_retries":
++        elif key == "persistent_exec_max_sessions":
++            require(type(value) is int and 1 <= value <= 64, f"{key} must be 1–64.")
++        elif key in ("unbounded_connection_retries", "persistent_exec"):
+             require(type(value) is bool, f"{key} must be true or false.")
+         else:
+             require(isinstance(value, str) and len(value) <= 1000, f"Invalid {key}.")

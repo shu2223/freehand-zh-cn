@@ -34,3 +34,5 @@ jobs:
           [void][System.Management.Automation.Language.Parser]::ParseFile(
             (Resolve-Path freehand-zh-CN-0.1.6/Patch.ps1).Path, [ref]$null, [ref]$issues)
           if ($issues) { $issues | Out-String | Write-Error }
+      - name: Verify the enhanced patch on its pinned upstream revision
+        run: python -I tests/verify_enhanced.py
